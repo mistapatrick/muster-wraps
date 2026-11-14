@@ -1,0 +1,1057 @@
+-- =====================================================================
+-- Muster Wraps Business App: database schema, security rules, functions
+-- Run once in the Supabase SQL Editor on a new project (then 02_seed.sql)
+-- =====================================================================
+
+create schema if not exists private;
+
+-- ---------- Types ----------------------------------------------------
+create type public.app_role as enum ('super_admin','admin','cashier','storekeeper','data_entry');
+create type public.material_kind as enum ('ingredient','consumable','resale');
+create type public.line_kind as enum ('material','recipe','gas','fixed');
+create type public.movement_type as enum ('opening','receive','issue','sale','adjust','void_return');
+create type public.pay_method as enum ('cash','transfer','pos');
+create type public.money_account as enum ('cash','bank');
+create type public.sale_status as enum ('completed','void_requested','void');
+create type public.capital_type as enum ('opening_balance','owner_in','owner_out','equipment','equipment_opening');
+create type public.pay_type as enum ('monthly','daily');
+create type public.run_status as enum ('draft','approved');
+
+-- ---------- People ---------------------------------------------------
+create table public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  full_name text not null default '' check (char_length(full_name) <= 80),
+  role public.app_role not null default 'cashier',
+  active boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+-- Every new login starts inactive with the lowest role until an admin enables it.
+create function private.handle_new_user() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.profiles (id, full_name)
+  values (new.id, coalesce(new.raw_user_meta_data->>'full_name', ''))
+  on conflict (id) do nothing;
+  return new;
+end $$;
+create trigger on_auth_user_created after insert on auth.users
+  for each row execute function private.handle_new_user();
+
+create function public.my_role() returns public.app_role
+language sql stable security definer set search_path = public as $$
+  select role from public.profiles where id = auth.uid() and active
+$$;
+create function public.is_admin() returns boolean language sql stable as $$
+  select coalesce(public.my_role() in ('super_admin','admin'), false) $$;
+create function public.is_office() returns boolean language sql stable as $$
+  select coalesce(public.my_role() in ('super_admin','admin','data_entry'), false) $$;
+create function public.is_store() returns boolean language sql stable as $$
+  select coalesce(public.my_role() in ('super_admin','admin','storekeeper','data_entry'), false) $$;
+create function public.is_till() returns boolean language sql stable as $$
+  select coalesce(public.my_role() in ('super_admin','admin','cashier'), false) $$;
+
+create function private.local_date(ts timestamptz) returns date
+language sql immutable as $$ select (ts at time zone 'Africa/Lagos')::date $$;
+create function private.today() returns date
+language sql stable as $$ select (now() at time zone 'Africa/Lagos')::date $$;
+
+-- ---------- Settings -------------------------------------------------
+create table public.settings (
+  id int primary key default 1 check (id = 1),
+  business_name text not null default 'Muster Wraps Limited' check (char_length(business_name) between 1 and 80),
+  address text not null default 'Kaduna, Nigeria' check (char_length(address) <= 160),
+  phone text not null default '' check (char_length(phone) <= 40),
+  receipt_footer text not null default 'Thank you for your patronage!' check (char_length(receipt_footer) <= 160),
+  gas_price_per_kg numeric(12,2) not null default 1178 check (gas_price_per_kg >= 0),
+  target_markup_pct numeric(6,2) not null default 35 check (target_markup_pct between 0 and 1000)
+);
+insert into public.settings (id) values (1);
+
+create table public.fixed_costs (
+  id uuid primary key default gen_random_uuid(),
+  name text not null unique check (char_length(name) between 1 and 80),
+  annual_amount numeric(14,2) not null default 0 check (annual_amount >= 0)
+);
+
+-- ---------- Raw materials and costing --------------------------------
+create table public.materials (
+  id uuid primary key default gen_random_uuid(),
+  name text not null unique check (char_length(name) between 1 and 80),
+  kind public.material_kind not null default 'ingredient',
+  purchase_unit text not null default 'Unit' check (char_length(purchase_unit) <= 40),
+  purchase_price numeric(14,2) not null default 0 check (purchase_price >= 0),
+  units_per_purchase numeric(14,3) not null default 1 check (units_per_purchase > 0),
+  base_unit text not null default 'g' check (base_unit in ('g','ml','piece')),
+  reorder_level numeric(14,3) not null default 0 check (reorder_level >= 0),
+  price_estimated boolean not null default false,
+  active boolean not null default true,
+  stock_qty numeric(14,3) not null default 0,
+  avg_cost numeric(14,6) not null default 0,
+  created_at timestamptz not null default now()
+);
+
+create table public.material_price_history (
+  id bigint generated always as identity primary key,
+  material_id uuid not null references public.materials(id) on delete cascade,
+  old_price numeric(14,2), new_price numeric(14,2),
+  old_units numeric(14,3), new_units numeric(14,3),
+  changed_by uuid default auth.uid(),
+  changed_at timestamptz not null default now()
+);
+create function private.log_material_price() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.purchase_price is distinct from old.purchase_price
+     or new.units_per_purchase is distinct from old.units_per_purchase then
+    insert into public.material_price_history (material_id, old_price, new_price, old_units, new_units)
+    values (new.id, old.purchase_price, new.purchase_price, old.units_per_purchase, new.units_per_purchase);
+  end if;
+  return new;
+end $$;
+create trigger material_price_log after update on public.materials
+  for each row execute function private.log_material_price();
+
+create table public.gas_settings (
+  id uuid primary key default gen_random_uuid(),
+  name text not null unique check (char_length(name) between 1 and 40),
+  burn_rate_kg_per_min numeric(10,5) not null check (burn_rate_kg_per_min >= 0)
+);
+
+create table public.recipes (
+  id uuid primary key default gen_random_uuid(),
+  name text not null unique check (char_length(name) between 1 and 80),
+  yield_qty numeric(12,3) not null default 1 check (yield_qty > 0),
+  yield_unit text not null default 'Plate' check (char_length(yield_unit) <= 30),
+  quantities_estimated boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+create table public.recipe_lines (
+  id uuid primary key default gen_random_uuid(),
+  recipe_id uuid not null references public.recipes(id) on delete cascade,
+  kind public.line_kind not null,
+  material_id uuid references public.materials(id) on delete restrict,
+  sub_recipe_id uuid references public.recipes(id) on delete restrict,
+  gas_setting_id uuid references public.gas_settings(id) on delete restrict,
+  quantity numeric(14,3) not null default 0 check (quantity >= 0),
+  fixed_cost numeric(14,2) not null default 0 check (fixed_cost >= 0),
+  label text not null default '' check (char_length(label) <= 80),
+  check (
+    (kind = 'material' and material_id is not null and sub_recipe_id is null and gas_setting_id is null) or
+    (kind = 'recipe' and sub_recipe_id is not null and material_id is null and gas_setting_id is null and sub_recipe_id <> recipe_id) or
+    (kind = 'gas' and gas_setting_id is not null and material_id is null and sub_recipe_id is null) or
+    (kind = 'fixed' and material_id is null and sub_recipe_id is null and gas_setting_id is null)
+  )
+);
+create index on public.recipe_lines (recipe_id);
+
+create table public.menu_items (
+  id uuid primary key default gen_random_uuid(),
+  name text not null unique check (char_length(name) between 1 and 80),
+  category text not null default 'Meals' check (category in ('Meals','Soup & Swallow','Proteins','Pastries','Drinks')),
+  price numeric(12,2) not null default 0 check (price >= 0),
+  counts_as_meal boolean not null default true,
+  active boolean not null default true,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+
+create table public.menu_item_components (
+  id uuid primary key default gen_random_uuid(),
+  menu_item_id uuid not null references public.menu_items(id) on delete cascade,
+  recipe_id uuid references public.recipes(id) on delete restrict,
+  material_id uuid references public.materials(id) on delete restrict,
+  quantity numeric(12,3) not null default 1 check (quantity > 0),
+  check ((recipe_id is not null) <> (material_id is not null))
+);
+create index on public.menu_item_components (menu_item_id);
+
+create table public.menu_price_history (
+  id bigint generated always as identity primary key,
+  menu_item_id uuid not null references public.menu_items(id) on delete cascade,
+  old_price numeric(12,2), new_price numeric(12,2),
+  changed_by uuid default auth.uid(),
+  changed_at timestamptz not null default now()
+);
+create function private.log_menu_price() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.price is distinct from old.price then
+    insert into public.menu_price_history (menu_item_id, old_price, new_price)
+    values (new.id, old.price, new.price);
+  end if;
+  return new;
+end $$;
+create trigger menu_price_log after update on public.menu_items
+  for each row execute function private.log_menu_price();
+
+-- Cost engine (internal; reached only through the guarded functions below)
+create function private.material_cost(p_material uuid) returns numeric
+language sql stable security definer set search_path = public as $$
+  select coalesce(purchase_price / nullif(units_per_purchase, 0), 0) from public.materials where id = p_material
+$$;
+
+create function private.recipe_unit_cost(p_recipe uuid, p_depth int default 0) returns numeric
+language plpgsql stable security definer set search_path = public as $$
+declare
+  v_total numeric := 0;
+  v_gas numeric;
+  v_yield numeric;
+  r record;
+begin
+  if p_depth > 6 then
+    raise exception 'Recipes are nested too deeply. Check for a recipe that uses itself.';
+  end if;
+  select gas_price_per_kg into v_gas from public.settings where id = 1;
+  select yield_qty into v_yield from public.recipes where id = p_recipe;
+  if v_yield is null then return 0; end if;
+  for r in
+    select l.kind, l.quantity, l.fixed_cost, l.material_id, l.sub_recipe_id, g.burn_rate_kg_per_min
+    from public.recipe_lines l
+    left join public.gas_settings g on g.id = l.gas_setting_id
+    where l.recipe_id = p_recipe
+  loop
+    v_total := v_total + case r.kind
+      when 'material' then r.quantity * private.material_cost(r.material_id)
+      when 'recipe' then r.quantity * private.recipe_unit_cost(r.sub_recipe_id, p_depth + 1)
+      when 'gas' then r.quantity * coalesce(r.burn_rate_kg_per_min, 0) * coalesce(v_gas, 0)
+      else r.fixed_cost end;
+  end loop;
+  return v_total / v_yield;
+end $$;
+
+create function private.menu_item_cost(p_item uuid) returns numeric
+language sql stable security definer set search_path = public as $$
+  select coalesce(sum(case
+    when c.recipe_id is not null then c.quantity * private.recipe_unit_cost(c.recipe_id)
+    else c.quantity * private.material_cost(c.material_id) end), 0)
+  from public.menu_item_components c where c.menu_item_id = p_item
+$$;
+
+create function public.menu_costs()
+returns table (id uuid, name text, category text, price numeric, active boolean, counts_as_meal boolean,
+               unit_cost numeric, profit numeric, markup_pct numeric, margin_pct numeric)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_office() then raise exception 'Not allowed'; end if;
+  return query
+  select m.id, m.name, m.category, m.price, m.active, m.counts_as_meal,
+         round(c.cost, 2), round(m.price - c.cost, 2),
+         case when c.cost > 0 then round((m.price - c.cost) / c.cost * 100, 1) end,
+         case when m.price > 0 then round((m.price - c.cost) / m.price * 100, 1) end
+  from public.menu_items m
+  cross join lateral (select private.menu_item_cost(m.id) as cost) c
+  order by m.sort_order, m.name;
+end $$;
+
+create function public.recipe_costs()
+returns table (id uuid, name text, yield_qty numeric, yield_unit text, quantities_estimated boolean,
+               batch_cost numeric, unit_cost numeric)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_office() then raise exception 'Not allowed'; end if;
+  return query
+  select r.id, r.name, r.yield_qty, r.yield_unit, r.quantities_estimated,
+         round(c.cost * r.yield_qty, 2), round(c.cost, 2)
+  from public.recipes r
+  cross join lateral (select private.recipe_unit_cost(r.id) as cost) c
+  order by r.name;
+end $$;
+
+create function public.recipe_line_costs(p_recipe uuid)
+returns table (id uuid, kind public.line_kind, label text, quantity numeric, unit text, line_cost numeric)
+language plpgsql stable security definer set search_path = public as $$
+declare v_gas numeric;
+begin
+  if not public.is_office() then raise exception 'Not allowed'; end if;
+  select gas_price_per_kg into v_gas from public.settings where settings.id = 1;
+  return query
+  select l.id, l.kind,
+    case l.kind when 'material' then m.name when 'recipe' then sr.name
+                when 'gas' then 'Gas: ' || g.name else l.label end,
+    l.quantity,
+    case l.kind when 'material' then m.base_unit when 'recipe' then sr.yield_unit
+                when 'gas' then 'min' else '' end,
+    round(case l.kind
+      when 'material' then l.quantity * private.material_cost(l.material_id)
+      when 'recipe' then l.quantity * private.recipe_unit_cost(l.sub_recipe_id, 1)
+      when 'gas' then l.quantity * g.burn_rate_kg_per_min * v_gas
+      else l.fixed_cost end, 2)
+  from public.recipe_lines l
+  left join public.materials m on m.id = l.material_id
+  left join public.recipes sr on sr.id = l.sub_recipe_id
+  left join public.gas_settings g on g.id = l.gas_setting_id
+  where l.recipe_id = p_recipe
+  order by l.kind, 3;
+end $$;
+
+-- ---------- Inventory ------------------------------------------------
+create table public.stock_movements (
+  id bigint generated always as identity primary key,
+  material_id uuid not null references public.materials(id) on delete restrict,
+  type public.movement_type not null,
+  quantity numeric(14,3) not null,           -- base units, signed
+  total_cost numeric(14,2) not null,         -- naira, signed
+  account public.money_account,              -- for 'receive': where the money came from
+  supplier text not null default '' check (char_length(supplier) <= 80),
+  note text not null default '' check (char_length(note) <= 200),
+  sale_id uuid,
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now()
+);
+create index on public.stock_movements (material_id);
+create index on public.stock_movements (created_at);
+
+create function private.unit_cost_now(p_material uuid) returns numeric
+language sql stable security definer set search_path = public as $$
+  select coalesce(nullif(avg_cost, 0), purchase_price / nullif(units_per_purchase, 0), 0)
+  from public.materials where id = p_material
+$$;
+
+create function public.receive_stock(p_material uuid, p_purchase_units numeric, p_amount numeric,
+  p_account public.money_account default 'cash', p_supplier text default '', p_opening boolean default false)
+returns numeric language plpgsql security definer set search_path = public as $$
+declare m public.materials; v_qty numeric; v_base numeric;
+begin
+  if not public.is_store() then raise exception 'Not allowed'; end if;
+  if p_opening and not public.is_admin() then raise exception 'Only the admin can enter opening stock'; end if;
+  if p_purchase_units is null or p_purchase_units <= 0 or p_purchase_units > 100000 then raise exception 'Enter a quantity above zero'; end if;
+  if p_amount is null or p_amount < 0 or p_amount > 1000000000 then raise exception 'Enter a valid amount'; end if;
+  select * into m from public.materials where id = p_material for update;
+  if not found then raise exception 'Item not found'; end if;
+  v_qty := round(p_purchase_units * m.units_per_purchase, 3);
+  v_base := greatest(m.stock_qty, 0);
+  insert into public.stock_movements (material_id, type, quantity, total_cost, account, supplier)
+  values (p_material, case when p_opening then 'opening' else 'receive' end::public.movement_type,
+          v_qty, round(p_amount, 2), case when p_opening then null else p_account end, left(coalesce(p_supplier, ''), 80));
+  update public.materials
+     set avg_cost = (v_base * private.unit_cost_now(p_material) + p_amount) / (v_base + v_qty),
+         stock_qty = stock_qty + v_qty
+   where id = p_material;
+  return v_qty;
+end $$;
+
+create function public.issue_stock(p_items jsonb, p_note text default '')
+returns int language plpgsql security definer set search_path = public as $$
+declare it record; m public.materials; n int := 0;
+begin
+  if not public.is_store() then raise exception 'Not allowed'; end if;
+  if jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 or jsonb_array_length(p_items) > 100 then
+    raise exception 'Choose at least one item';
+  end if;
+  for it in select * from jsonb_to_recordset(p_items) as x(material_id uuid, quantity numeric) loop
+    if it.quantity is null or it.quantity <= 0 then raise exception 'Quantities must be above zero'; end if;
+    select * into m from public.materials where id = it.material_id for update;
+    if not found then raise exception 'Item not found'; end if;
+    if it.quantity > m.stock_qty then
+      raise exception 'Only % % of % in stock', trim(to_char(m.stock_qty, 'FM999999990.###')), m.base_unit, m.name;
+    end if;
+    insert into public.stock_movements (material_id, type, quantity, total_cost, note)
+    values (m.id, 'issue', -it.quantity, -round(it.quantity * private.unit_cost_now(m.id), 2), left(coalesce(p_note, ''), 200));
+    update public.materials set stock_qty = stock_qty - it.quantity where id = m.id;
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+create function public.count_stock(p_material uuid, p_counted numeric, p_note text default '')
+returns numeric language plpgsql security definer set search_path = public as $$
+declare m public.materials; v_diff numeric;
+begin
+  if not public.is_store() then raise exception 'Not allowed'; end if;
+  if p_counted is null or p_counted < 0 or p_counted > 100000000 then raise exception 'Enter a valid count'; end if;
+  select * into m from public.materials where id = p_material for update;
+  if not found then raise exception 'Item not found'; end if;
+  v_diff := round(p_counted - m.stock_qty, 3);
+  if v_diff = 0 then return 0; end if;
+  insert into public.stock_movements (material_id, type, quantity, total_cost, note)
+  values (m.id, 'adjust', v_diff, round(v_diff * private.unit_cost_now(m.id), 2), left(coalesce(p_note, ''), 200));
+  update public.materials set stock_qty = p_counted where id = m.id;
+  return v_diff;
+end $$;
+
+-- Stock list without prices, for the store roles
+create view public.stock_levels as
+  select id, name, kind, purchase_unit, units_per_purchase, base_unit, reorder_level, stock_qty, active
+  from public.materials where public.is_store();
+
+create view public.stock_history as
+  select s.id, s.material_id, m.name as material_name, m.base_unit, s.type, s.quantity, s.note, s.supplier,
+         s.created_at, p.full_name as by_name
+  from public.stock_movements s
+  join public.materials m on m.id = s.material_id
+  left join public.profiles p on p.id = s.created_by
+  where public.is_store();
+
+-- ---------- Sales ----------------------------------------------------
+create sequence public.receipt_seq;
+
+create table public.shifts (
+  id uuid primary key default gen_random_uuid(),
+  cashier_id uuid not null default auth.uid() references public.profiles(id),
+  opened_at timestamptz not null default now(),
+  closed_at timestamptz,
+  expected_cash numeric(14,2),
+  counted_cash numeric(14,2),
+  difference numeric(14,2)
+);
+create unique index one_open_shift on public.shifts (cashier_id) where closed_at is null;
+
+create table public.sales (
+  id uuid primary key default gen_random_uuid(),
+  receipt_no bigint not null unique default nextval('public.receipt_seq'),
+  shift_id uuid not null references public.shifts(id),
+  cashier_id uuid not null references public.profiles(id),
+  total numeric(14,2) not null check (total >= 0),
+  payment_method public.pay_method not null,
+  amount_tendered numeric(14,2) not null default 0,
+  change_due numeric(14,2) not null default 0,
+  status public.sale_status not null default 'completed',
+  void_reason text not null default '' check (char_length(void_reason) <= 200),
+  created_at timestamptz not null default now()
+);
+create index on public.sales (created_at);
+create index on public.sales (cashier_id);
+
+create table public.sale_lines (
+  id bigint generated always as identity primary key,
+  sale_id uuid not null references public.sales(id) on delete cascade,
+  menu_item_id uuid not null references public.menu_items(id),
+  name text not null,
+  quantity int not null check (quantity > 0),
+  unit_price numeric(12,2) not null,
+  unit_cost numeric(12,2) not null,
+  line_total numeric(14,2) not null
+);
+create index on public.sale_lines (sale_id);
+create index on public.sale_lines (menu_item_id);
+
+create function public.create_sale(p_items jsonb, p_method public.pay_method, p_tendered numeric default 0)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare
+  v_shift uuid; v_sale public.sales; v_total numeric; v_n int; v_found int; c record;
+begin
+  if not public.is_till() then raise exception 'Not allowed'; end if;
+  if jsonb_typeof(p_items) <> 'array' then raise exception 'The cart is empty'; end if;
+  v_n := jsonb_array_length(p_items);
+  if v_n = 0 or v_n > 100 then raise exception 'The cart is empty'; end if;
+
+  create temp table _cart on commit drop as
+    select m.id as menu_item_id, m.name, x.quantity, m.price, round(private.menu_item_cost(m.id), 2) as cost
+    from jsonb_to_recordset(p_items) as x(menu_item_id uuid, quantity int)
+    join public.menu_items m on m.id = x.menu_item_id and m.active;
+  select count(*), sum(quantity * price) into v_found, v_total from _cart;
+  if v_found <> v_n then raise exception 'An item in the cart is no longer on the menu. Refresh and try again.'; end if;
+  if exists (select 1 from _cart where quantity is null or quantity < 1 or quantity > 999) then
+    raise exception 'Quantities must be between 1 and 999';
+  end if;
+  if p_method = 'cash' then
+    if p_tendered is null or p_tendered < v_total then raise exception 'Cash received is less than the total'; end if;
+  else
+    p_tendered := v_total;
+  end if;
+
+  select id into v_shift from public.shifts where cashier_id = auth.uid() and closed_at is null;
+  if v_shift is null then
+    insert into public.shifts (cashier_id) values (auth.uid()) returning id into v_shift;
+  end if;
+
+  insert into public.sales (shift_id, cashier_id, total, payment_method, amount_tendered, change_due)
+  values (v_shift, auth.uid(), v_total, p_method, p_tendered, p_tendered - v_total)
+  returning * into v_sale;
+
+  insert into public.sale_lines (sale_id, menu_item_id, name, quantity, unit_price, unit_cost, line_total)
+  select v_sale.id, menu_item_id, name, quantity, price, cost, quantity * price from _cart;
+
+  -- Resale items (drinks, water) leave stock at the moment of sale
+  for c in
+    select mc.material_id, sum(mc.quantity * k.quantity) as qty
+    from _cart k
+    join public.menu_item_components mc on mc.menu_item_id = k.menu_item_id and mc.material_id is not null
+    join public.materials mt on mt.id = mc.material_id and mt.kind = 'resale'
+    group by mc.material_id
+  loop
+    insert into public.stock_movements (material_id, type, quantity, total_cost, sale_id)
+    values (c.material_id, 'sale', -c.qty, -round(c.qty * private.unit_cost_now(c.material_id), 2), v_sale.id);
+    update public.materials set stock_qty = stock_qty - c.qty where id = c.material_id;
+  end loop;
+  drop table _cart;
+
+  return jsonb_build_object(
+    'id', v_sale.id, 'receipt_no', v_sale.receipt_no, 'total', v_sale.total,
+    'payment_method', v_sale.payment_method, 'amount_tendered', v_sale.amount_tendered,
+    'change_due', v_sale.change_due, 'created_at', v_sale.created_at,
+    'cashier', (select full_name from public.profiles where id = auth.uid()),
+    'lines', (select jsonb_agg(jsonb_build_object('name', name, 'quantity', quantity,
+              'unit_price', unit_price, 'line_total', line_total) order by id)
+              from public.sale_lines where sale_id = v_sale.id));
+end $$;
+
+create function public.request_void(p_sale uuid, p_reason text)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_till() then raise exception 'Not allowed'; end if;
+  if char_length(trim(coalesce(p_reason, ''))) < 3 then raise exception 'Give a reason for the void'; end if;
+  update public.sales set status = 'void_requested', void_reason = left(trim(p_reason), 200)
+   where id = p_sale and status = 'completed' and (cashier_id = auth.uid() or public.is_admin());
+  if not found then raise exception 'Sale not found or already voided'; end if;
+end $$;
+
+create function public.decide_void(p_sale uuid, p_approve boolean)
+returns void language plpgsql security definer set search_path = public as $$
+declare mv record;
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  if not p_approve then
+    update public.sales set status = 'completed' where id = p_sale and status = 'void_requested';
+    if not found then raise exception 'No void request on this sale'; end if;
+    return;
+  end if;
+  update public.sales set status = 'void' where id = p_sale and status in ('void_requested','completed');
+  if not found then raise exception 'Sale not found or already voided'; end if;
+  for mv in select material_id, quantity, total_cost from public.stock_movements where sale_id = p_sale and type = 'sale' loop
+    insert into public.stock_movements (material_id, type, quantity, total_cost, sale_id, note)
+    values (mv.material_id, 'void_return', -mv.quantity, -mv.total_cost, p_sale, 'Sale voided');
+    update public.materials set stock_qty = stock_qty - mv.quantity where id = mv.material_id;
+  end loop;
+end $$;
+
+create function public.shift_summary()
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+declare s public.shifts;
+begin
+  if not public.is_till() then raise exception 'Not allowed'; end if;
+  select * into s from public.shifts where cashier_id = auth.uid() and closed_at is null;
+  if not found then return jsonb_build_object('open', false); end if;
+  return (select jsonb_build_object('open', true, 'opened_at', s.opened_at,
+      'sales_count', count(*) filter (where status <> 'void'),
+      'total', coalesce(sum(total) filter (where status <> 'void'), 0),
+      'cash', coalesce(sum(total) filter (where status <> 'void' and payment_method = 'cash'), 0),
+      'transfer', coalesce(sum(total) filter (where status <> 'void' and payment_method = 'transfer'), 0),
+      'pos', coalesce(sum(total) filter (where status <> 'void' and payment_method = 'pos'), 0))
+    from public.sales where shift_id = s.id);
+end $$;
+
+create function public.close_shift(p_counted numeric)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare s public.shifts; v_expected numeric;
+begin
+  if not public.is_till() then raise exception 'Not allowed'; end if;
+  if p_counted is null or p_counted < 0 or p_counted > 1000000000 then raise exception 'Enter the cash you counted'; end if;
+  select * into s from public.shifts where cashier_id = auth.uid() and closed_at is null for update;
+  if not found then raise exception 'No open shift'; end if;
+  select coalesce(sum(total), 0) into v_expected from public.sales
+   where shift_id = s.id and status <> 'void' and payment_method = 'cash';
+  update public.shifts set closed_at = now(), expected_cash = v_expected, counted_cash = p_counted,
+         difference = p_counted - v_expected where id = s.id;
+  return jsonb_build_object('expected_cash', v_expected, 'counted_cash', p_counted, 'difference', p_counted - v_expected);
+end $$;
+
+-- ---------- Money: expenses, capital, payroll -------------------------
+create table public.expenses (
+  id uuid primary key default gen_random_uuid(),
+  expense_date date not null default ((now() at time zone 'Africa/Lagos')::date),
+  category text not null check (char_length(category) between 1 and 60),
+  description text not null default '' check (char_length(description) <= 200),
+  amount numeric(14,2) not null check (amount > 0),
+  account public.money_account not null default 'cash',
+  covers_from date,
+  covers_to date,
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now(),
+  check ((covers_from is null and covers_to is null) or (covers_from is not null and covers_to is not null and covers_to >= covers_from))
+);
+create index on public.expenses (expense_date);
+
+create table public.capital_entries (
+  id uuid primary key default gen_random_uuid(),
+  entry_date date not null default ((now() at time zone 'Africa/Lagos')::date),
+  type public.capital_type not null,
+  account public.money_account,
+  amount numeric(14,2) not null check (amount > 0),
+  description text not null default '' check (char_length(description) <= 200),
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now(),
+  check ((type = 'equipment_opening' and account is null) or (type <> 'equipment_opening' and account is not null))
+);
+
+create table public.staff (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (char_length(name) between 1 and 80),
+  job_title text not null default '' check (char_length(job_title) <= 60),
+  phone text not null default '' check (char_length(phone) <= 40),
+  pay_type public.pay_type not null default 'monthly',
+  rate numeric(12,2) not null default 0 check (rate >= 0),
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table public.pay_runs (
+  id uuid primary key default gen_random_uuid(),
+  period_month date not null unique check (extract(day from period_month) = 1),
+  status public.run_status not null default 'draft',
+  pay_date date,
+  account public.money_account,
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now()
+);
+
+create table public.salary_advances (
+  id uuid primary key default gen_random_uuid(),
+  staff_id uuid not null references public.staff(id) on delete restrict,
+  advance_date date not null default ((now() at time zone 'Africa/Lagos')::date),
+  amount numeric(12,2) not null check (amount > 0),
+  account public.money_account not null default 'cash',
+  recovered_run uuid references public.pay_runs(id),
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now()
+);
+
+create table public.pay_run_lines (
+  id uuid primary key default gen_random_uuid(),
+  run_id uuid not null references public.pay_runs(id) on delete cascade,
+  staff_id uuid not null references public.staff(id) on delete restrict,
+  staff_name text not null,
+  days_worked numeric(5,1) not null default 26 check (days_worked between 0 and 31),
+  gross numeric(12,2) not null default 0 check (gross >= 0),
+  bonus numeric(12,2) not null default 0 check (bonus >= 0),
+  advances numeric(12,2) not null default 0 check (advances >= 0),
+  deductions numeric(12,2) not null default 0 check (deductions >= 0),
+  net numeric(12,2) generated always as (gross + bonus - advances - deductions) stored,
+  unique (run_id, staff_id)
+);
+
+create function public.create_pay_run(p_month date)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare v_run uuid; v_month date := date_trunc('month', p_month)::date;
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  if exists (select 1 from public.pay_runs where period_month = v_month) then
+    raise exception 'A pay run for that month already exists';
+  end if;
+  insert into public.pay_runs (period_month) values (v_month) returning id into v_run;
+  insert into public.pay_run_lines (run_id, staff_id, staff_name, days_worked, gross, advances)
+  select v_run, s.id, s.name, 26,
+         case s.pay_type when 'monthly' then s.rate else s.rate * 26 end,
+         coalesce((select sum(a.amount) from public.salary_advances a where a.staff_id = s.id and a.recovered_run is null), 0)
+  from public.staff s where s.active;
+  return v_run;
+end $$;
+
+create function public.approve_pay_run(p_run uuid, p_account public.money_account, p_pay_date date default null)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_date date := coalesce(p_pay_date, private.today());
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  perform 1 from public.pay_runs where id = p_run and status = 'draft' for update;
+  if not found then raise exception 'Pay run not found or already approved'; end if;
+  -- Recover every outstanding advance dated on or before the pay date
+  update public.salary_advances a set recovered_run = p_run
+   where a.recovered_run is null and a.advance_date <= v_date
+     and a.staff_id in (select staff_id from public.pay_run_lines where run_id = p_run);
+  update public.pay_run_lines l set advances = coalesce(
+    (select sum(a.amount) from public.salary_advances a where a.recovered_run = p_run and a.staff_id = l.staff_id), 0)
+   where l.run_id = p_run;
+  if exists (select 1 from public.pay_run_lines where run_id = p_run and net < 0) then
+    raise exception 'A staff member has advances and deductions above their pay. Reduce the deduction or add a bonus.';
+  end if;
+  update public.pay_runs set status = 'approved', pay_date = v_date, account = p_account where id = p_run;
+end $$;
+
+-- ---------- Audit log -------------------------------------------------
+create table public.audit_log (
+  id bigint generated always as identity primary key,
+  at timestamptz not null default now(),
+  user_id uuid,
+  action text not null,
+  entity text not null,
+  entity_id text,
+  details jsonb
+);
+create index on public.audit_log (at desc);
+
+create function private.audit() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare v_row jsonb; v_old jsonb;
+begin
+  if tg_op = 'DELETE' then v_row := to_jsonb(old); else v_row := to_jsonb(new); end if;
+  if tg_op = 'UPDATE' then
+    select jsonb_object_agg(n.key, jsonb_build_object('from', o.value, 'to', n.value)) into v_old
+    from jsonb_each(to_jsonb(new)) n join jsonb_each(to_jsonb(old)) o on o.key = n.key
+    where n.value is distinct from o.value and n.key not in ('stock_qty','avg_cost');
+    if v_old is null then return new; end if;
+  end if;
+  insert into public.audit_log (user_id, action, entity, entity_id, details)
+  values (auth.uid(), lower(tg_op), tg_table_name, v_row->>'id',
+          case tg_op when 'UPDATE' then v_old else v_row - 'stock_qty' - 'avg_cost' end);
+  return coalesce(new, old);
+end $$;
+
+do $$
+declare t text;
+begin
+  foreach t in array array['profiles','settings','fixed_costs','materials','gas_settings','recipes','recipe_lines',
+    'menu_items','menu_item_components','expenses','capital_entries','staff','salary_advances','pay_runs',
+    'pay_run_lines','sales','shifts','stock_movements'] loop
+    execute format('create trigger audit_%1$s after insert or update or delete on public.%1$I for each row execute function private.audit()', t);
+  end loop;
+end $$;
+
+-- ---------- Admin: user profiles --------------------------------------
+create function public.admin_set_profile(p_user uuid, p_full_name text, p_role public.app_role, p_active boolean)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_me public.app_role := public.my_role(); v_target public.app_role;
+begin
+  if v_me is null or v_me not in ('super_admin','admin') then raise exception 'Not allowed'; end if;
+  select role into v_target from public.profiles where id = p_user;
+  if not found then raise exception 'User not found'; end if;
+  if v_me = 'admin' and (v_target = 'super_admin' or p_role = 'super_admin') then
+    raise exception 'Only the Super Admin can manage a Super Admin account';
+  end if;
+  if p_user = auth.uid() and (p_role <> v_target or not p_active) then
+    raise exception 'You cannot change your own role or disable yourself';
+  end if;
+  update public.profiles set full_name = left(trim(coalesce(p_full_name, '')), 80), role = p_role, active = p_active
+   where id = p_user;
+end $$;
+
+-- ---------- Financial statements --------------------------------------
+create view private.cash_events as
+  select private.local_date(created_at) as d,
+         (case when payment_method = 'cash' then 'cash' else 'bank' end)::public.money_account as account,
+         total as amount, 'sales_' || payment_method::text as kind
+    from public.sales where status <> 'void'
+  union all
+  select private.local_date(created_at), account, -total_cost, 'stock_purchases'
+    from public.stock_movements where type = 'receive'
+  union all
+  select expense_date, account, -amount, 'expenses' from public.expenses
+  union all
+  select advance_date, account, -amount, 'salaries' from public.salary_advances
+  union all
+  select r.pay_date, r.account, -sum(l.net), 'salaries'
+    from public.pay_runs r join public.pay_run_lines l on l.run_id = r.id
+   where r.status = 'approved' group by r.id, r.pay_date, r.account
+  union all
+  select entry_date, account,
+         case when type in ('opening_balance','owner_in') then amount else -amount end,
+         case type when 'opening_balance' then 'owner_in' else type::text end
+    from public.capital_entries where type <> 'equipment_opening';
+
+-- Share of an expense that belongs to the window [p_from, p_to]
+create function private.expense_share(e public.expenses, p_from date, p_to date) returns numeric
+language sql immutable as $$
+  select case
+    when e.covers_from is null then case when e.expense_date between p_from and p_to then e.amount else 0 end
+    else e.amount * greatest(0, least(e.covers_to, p_to) - greatest(e.covers_from, p_from) + 1)
+         / (e.covers_to - e.covers_from + 1) end
+$$;
+
+create function private.income(p_from date, p_to date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare v_sales numeric; v_cogs numeric; v_waste numeric; v_sal numeric; v_exp jsonb; v_exp_total numeric;
+begin
+  select coalesce(sum(total), 0) into v_sales from public.sales
+   where status <> 'void' and private.local_date(created_at) between p_from and p_to;
+  select coalesce(-sum(total_cost) filter (where type in ('issue','sale','void_return')), 0),
+         coalesce(-sum(total_cost) filter (where type = 'adjust'), 0)
+    into v_cogs, v_waste from public.stock_movements
+   where private.local_date(created_at) between p_from and p_to;
+  select coalesce(sum(l.gross + l.bonus - l.deductions), 0) into v_sal
+    from public.pay_runs r join public.pay_run_lines l on l.run_id = r.id
+   where r.status = 'approved' and r.pay_date between p_from and p_to;
+  select coalesce(jsonb_agg(jsonb_build_object('category', category, 'amount', round(amt, 2)) order by amt desc), '[]'::jsonb),
+         coalesce(sum(amt), 0)
+    into v_exp, v_exp_total
+    from (select category, sum(private.expense_share(e, p_from, p_to)) as amt
+            from public.expenses e group by category) x where amt <> 0;
+  return jsonb_build_object('from', p_from, 'to', p_to,
+    'sales', round(v_sales, 2), 'cost_of_sales', round(v_cogs, 2), 'gross_profit', round(v_sales - v_cogs, 2),
+    'expenses', v_exp, 'expenses_total', round(v_exp_total, 2), 'salaries', round(v_sal, 2), 'wastage', round(v_waste, 2),
+    'total_operating', round(v_exp_total + v_sal + v_waste, 2),
+    'net_profit', round(v_sales - v_cogs - v_exp_total - v_sal - v_waste, 2));
+end $$;
+
+create function public.income_statement(p_from date, p_to date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  if p_from is null or p_to is null or p_to < p_from then raise exception 'Choose a valid period'; end if;
+  return private.income(p_from, p_to);
+end $$;
+
+create function public.cash_flow(p_from date, p_to date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare v_open numeric; v_lines jsonb; v_net numeric;
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  if p_from is null or p_to is null or p_to < p_from then raise exception 'Choose a valid period'; end if;
+  select coalesce(sum(amount), 0) into v_open from private.cash_events where d < p_from;
+  select coalesce(jsonb_object_agg(kind, round(amt, 2)), '{}'::jsonb), coalesce(sum(amt), 0) into v_lines, v_net
+    from (select kind, sum(amount) as amt from private.cash_events where d between p_from and p_to group by kind) x;
+  return jsonb_build_object('from', p_from, 'to', p_to, 'opening', round(v_open, 2), 'lines', v_lines,
+    'net_change', round(v_net, 2), 'closing', round(v_open + v_net, 2),
+    'closing_cash', (select coalesce(round(sum(amount), 2), 0) from private.cash_events where d <= p_to and account = 'cash'),
+    'closing_bank', (select coalesce(round(sum(amount), 2), 0) from private.cash_events where d <= p_to and account = 'bank'));
+end $$;
+
+create function private.position(p_as_of date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare v_cash numeric; v_bank numeric; v_inv numeric; v_prepaid numeric; v_accrued numeric; v_adv numeric;
+        v_equip numeric; v_capital numeric; v_retained numeric; v_assets numeric;
+begin
+  select coalesce(sum(amount) filter (where account = 'cash'), 0), coalesce(sum(amount) filter (where account = 'bank'), 0)
+    into v_cash, v_bank from private.cash_events where d <= p_as_of;
+  select coalesce(sum(total_cost), 0) into v_inv from public.stock_movements where private.local_date(created_at) <= p_as_of;
+  select coalesce(sum(greatest(x, 0)), 0), coalesce(sum(greatest(-x, 0)), 0) into v_prepaid, v_accrued
+    from (select (case when e.expense_date <= p_as_of then e.amount else 0 end)
+                 - private.expense_share(e, date '1900-01-01', p_as_of) as x from public.expenses e) t;
+  select coalesce(sum(a.amount), 0) into v_adv from public.salary_advances a
+    left join public.pay_runs r on r.id = a.recovered_run
+   where a.advance_date <= p_as_of and (a.recovered_run is null or r.pay_date > p_as_of);
+  select coalesce(sum(amount), 0) into v_equip from public.capital_entries
+   where type in ('equipment','equipment_opening') and entry_date <= p_as_of;
+  select coalesce(sum(case when type in ('opening_balance','owner_in','equipment_opening') then amount
+                           when type = 'owner_out' then -amount else 0 end), 0)
+    into v_capital from public.capital_entries where entry_date <= p_as_of;
+  v_capital := v_capital + (select coalesce(sum(total_cost), 0) from public.stock_movements
+                             where type = 'opening' and private.local_date(created_at) <= p_as_of);
+  v_retained := (private.income(date '1900-01-01', p_as_of)->>'net_profit')::numeric;
+  v_assets := v_cash + v_bank + v_inv + v_prepaid + v_adv + v_equip;
+  return jsonb_build_object('as_of', p_as_of,
+    'cash', round(v_cash, 2), 'bank', round(v_bank, 2), 'inventory', round(v_inv, 2), 'prepaid', round(v_prepaid, 2),
+    'staff_advances', round(v_adv, 2), 'equipment', round(v_equip, 2), 'total_assets', round(v_assets, 2),
+    'accrued_expenses', round(v_accrued, 2), 'total_liabilities', round(v_accrued, 2),
+    'owner_capital', round(v_capital, 2), 'retained_profit', round(v_retained, 2),
+    'total_equity', round(v_capital + v_retained, 2),
+    'difference', round(v_assets - v_accrued - v_capital - v_retained, 2));
+end $$;
+
+create function public.financial_position(p_as_of date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  if p_as_of is null then raise exception 'Choose a date'; end if;
+  return private.position(p_as_of);
+end $$;
+
+-- ---------- Analytics and dashboard -----------------------------------
+create function public.item_performance(p_from date, p_to date)
+returns table (id uuid, name text, category text, counts_as_meal boolean, units bigint, revenue numeric, profit numeric)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  return query
+  select m.id, m.name, m.category, m.counts_as_meal,
+         coalesce(sum(l.quantity), 0)::bigint,
+         coalesce(sum(l.line_total), 0),
+         coalesce(sum(l.quantity * (l.unit_price - l.unit_cost)), 0)
+  from public.menu_items m
+  left join (public.sale_lines l join public.sales s on s.id = l.sale_id and s.status <> 'void'
+             and private.local_date(s.created_at) between p_from and p_to) on l.menu_item_id = m.id
+  where m.active or l.id is not null
+  group by m.id order by 5 desc, m.name;
+end $$;
+
+create function public.daily_sales(p_from date, p_to date)
+returns table (day date, sales numeric, meals bigint, orders bigint)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  return query
+  select g.d::date,
+    coalesce((select sum(s.total) from public.sales s where s.status <> 'void' and private.local_date(s.created_at) = g.d::date), 0),
+    coalesce((select sum(l.quantity) from public.sale_lines l join public.sales s on s.id = l.sale_id
+               join public.menu_items m on m.id = l.menu_item_id
+              where s.status <> 'void' and m.counts_as_meal and private.local_date(s.created_at) = g.d::date), 0)::bigint,
+    (select count(*) from public.sales s where s.status <> 'void' and private.local_date(s.created_at) = g.d::date)
+  from generate_series(p_from, least(p_to, p_from + 92), interval '1 day') g(d);
+end $$;
+
+create function public.dashboard(p_period text default 'month') returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  v_today date := private.today();
+  v_month date := date_trunc('month', private.today())::date;
+  v_from date; v_to date;
+  v_fixed numeric; v_contrib numeric; v_income jsonb; v_pos jsonb; v_target numeric;
+  v_perf jsonb; v_margins jsonb;
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  case p_period
+    when 'today' then v_from := v_today; v_to := v_today;
+    when '7d' then v_from := v_today - 6; v_to := v_today;
+    when 'last_month' then v_from := (v_month - interval '1 month')::date; v_to := v_month - 1;
+    else v_from := v_month; v_to := v_today;
+  end case;
+  select target_markup_pct into v_target from public.settings where id = 1;
+  select coalesce(sum(annual_amount), 0) / 365 into v_fixed from public.fixed_costs;
+
+  -- Contribution per meal: real sales mix over 30 days, else the menu average
+  select sum(l.quantity * (l.unit_price - l.unit_cost)) / nullif(sum(l.quantity), 0) into v_contrib
+    from public.sale_lines l join public.sales s on s.id = l.sale_id
+    join public.menu_items m on m.id = l.menu_item_id
+   where s.status <> 'void' and m.counts_as_meal and s.created_at > now() - interval '30 days';
+  if v_contrib is null or v_contrib <= 0 then
+    select avg(price - private.menu_item_cost(id)) into v_contrib from public.menu_items where active and counts_as_meal;
+  end if;
+
+  v_income := private.income(v_month, v_today);
+  v_pos := private.position(v_today);
+
+  with perf as (
+    select m.id, m.name, coalesce(sum(l.quantity), 0) as units,
+           coalesce(sum(l.quantity * (l.unit_price - l.unit_cost)), 0) as profit
+    from public.menu_items m
+    left join (public.sale_lines l join public.sales s on s.id = l.sale_id and s.status <> 'void'
+               and private.local_date(s.created_at) between v_from and v_to) on l.menu_item_id = m.id
+    where m.active and m.counts_as_meal group by m.id)
+  select jsonb_build_object(
+    'has_sales', (select coalesce(sum(units), 0) > 0 from perf),
+    'best_selling', (select jsonb_build_object('name', name, 'units', units, 'profit', round(profit, 2)) from perf order by units desc, name limit 1),
+    'best_performing', (select jsonb_build_object('name', name, 'units', units, 'profit', round(profit, 2)) from perf order by profit desc, name limit 1),
+    'worst_performing', (select jsonb_build_object('name', name, 'units', units, 'profit', round(profit, 2)) from perf order by profit asc, name limit 1))
+  into v_perf;
+
+  with mc as (
+    select m.name, m.price, private.menu_item_cost(m.id) as cost
+    from public.menu_items m where m.active and m.counts_as_meal and m.price > 0)
+  select jsonb_build_object(
+    'best_margin', (select jsonb_build_object('name', name, 'margin_pct', round((price - cost) / price * 100, 1), 'profit', round(price - cost, 2)) from mc order by (price - cost) / price desc, name limit 1),
+    'least_margin', (select jsonb_build_object('name', name, 'margin_pct', round((price - cost) / price * 100, 1), 'profit', round(price - cost, 2)) from mc order by (price - cost) / price asc, name limit 1),
+    'below_target', (select coalesce(jsonb_agg(jsonb_build_object('name', name, 'markup_pct', round((price - cost) / cost * 100, 1)) order by (price - cost) / cost), '[]'::jsonb)
+                       from mc where cost > 0 and (price - cost) / cost * 100 < v_target))
+  into v_margins;
+
+  return jsonb_build_object(
+    'period', p_period, 'period_from', v_from, 'period_to', v_to,
+    'meals_24h', (select coalesce(sum(l.quantity), 0) from public.sale_lines l join public.sales s on s.id = l.sale_id
+                    join public.menu_items m on m.id = l.menu_item_id
+                   where s.status <> 'void' and m.counts_as_meal and s.created_at > now() - interval '24 hours'),
+    'meals_prev_24h', (select coalesce(sum(l.quantity), 0) from public.sale_lines l join public.sales s on s.id = l.sale_id
+                    join public.menu_items m on m.id = l.menu_item_id
+                   where s.status <> 'void' and m.counts_as_meal
+                     and s.created_at > now() - interval '48 hours' and s.created_at <= now() - interval '24 hours'),
+    'sales_today', (select jsonb_build_object(
+        'total', coalesce(sum(total), 0),
+        'cash', coalesce(sum(total) filter (where payment_method = 'cash'), 0),
+        'transfer', coalesce(sum(total) filter (where payment_method = 'transfer'), 0),
+        'pos', coalesce(sum(total) filter (where payment_method = 'pos'), 0),
+        'orders', count(*))
+      from public.sales where status <> 'void' and private.local_date(created_at) = v_today),
+    'sales_yesterday', (select coalesce(sum(total), 0) from public.sales
+                         where status <> 'void' and private.local_date(created_at) = v_today - 1),
+    'meals_today', (select coalesce(sum(l.quantity), 0) from public.sale_lines l join public.sales s on s.id = l.sale_id
+                    join public.menu_items m on m.id = l.menu_item_id
+                   where s.status <> 'void' and m.counts_as_meal and private.local_date(s.created_at) = v_today),
+    'break_even', jsonb_build_object('daily_fixed', round(v_fixed, 2), 'contribution', round(coalesce(v_contrib, 0), 2),
+        'meals_needed', case when coalesce(v_contrib, 0) > 0 then ceil(v_fixed / v_contrib) end),
+    'meals_this_month', (select coalesce(sum(l.quantity), 0) from public.sale_lines l join public.sales s on s.id = l.sale_id
+                    join public.menu_items m on m.id = l.menu_item_id
+                   where s.status <> 'void' and m.counts_as_meal and private.local_date(s.created_at) >= v_month),
+    'meals_last_month', (select coalesce(sum(l.quantity), 0) from public.sale_lines l join public.sales s on s.id = l.sale_id
+                    join public.menu_items m on m.id = l.menu_item_id
+                   where s.status <> 'void' and m.counts_as_meal
+                     and private.local_date(s.created_at) >= (v_month - interval '1 month')::date
+                     and private.local_date(s.created_at) < v_month),
+    'performance', v_perf,
+    'margins', v_margins,
+    'month', jsonb_build_object('sales', v_income->'sales', 'gross_profit', v_income->'gross_profit', 'net_profit', v_income->'net_profit'),
+    'cash', v_pos->'cash', 'bank', v_pos->'bank',
+    'attention', jsonb_build_object(
+      'low_stock', (select coalesce(jsonb_agg(jsonb_build_object('name', name, 'stock_qty', stock_qty, 'base_unit', base_unit, 'reorder_level', reorder_level) order by name), '[]'::jsonb)
+                      from public.materials where active and reorder_level > 0 and stock_qty <= reorder_level),
+      'pending_voids', (select count(*) from public.sales where status = 'void_requested'),
+      'shift_differences', (select coalesce(jsonb_agg(jsonb_build_object('cashier', p.full_name, 'closed_at', s.closed_at, 'difference', s.difference) order by s.closed_at desc), '[]'::jsonb)
+                      from public.shifts s join public.profiles p on p.id = s.cashier_id
+                     where s.closed_at > now() - interval '7 days' and s.difference <> 0),
+      'price_changes', (select coalesce(jsonb_agg(jsonb_build_object('name', m.name, 'old_price', h.old_price, 'new_price', h.new_price, 'changed_at', h.changed_at, 'by', p.full_name) order by h.changed_at desc), '[]'::jsonb)
+                      from public.menu_price_history h join public.menu_items m on m.id = h.menu_item_id
+                      left join public.profiles p on p.id = h.changed_by
+                     where h.changed_at > now() - interval '7 days'),
+      'stock_adjustments', (select coalesce(jsonb_agg(jsonb_build_object('name', m.name, 'quantity', s.quantity, 'base_unit', m.base_unit, 'cost', s.total_cost, 'at', s.created_at, 'note', s.note) order by s.created_at desc), '[]'::jsonb)
+                      from public.stock_movements s join public.materials m on m.id = s.material_id
+                     where s.type = 'adjust' and s.created_at > now() - interval '7 days')));
+end $$;
+
+-- ---------- Row-level security ----------------------------------------
+do $$
+declare t text;
+begin
+  for t in select tablename from pg_tables where schemaname = 'public' loop
+    execute format('alter table public.%I enable row level security', t);
+  end loop;
+end $$;
+
+-- profiles: read own row; admins read all. Changes only through admin_set_profile().
+create policy profiles_read on public.profiles for select to authenticated using (id = auth.uid() or public.is_admin());
+
+create policy settings_read on public.settings for select to authenticated using (public.my_role() is not null);
+create policy settings_write on public.settings for update to authenticated using (public.is_office()) with check (public.is_office());
+
+create policy fixed_costs_all on public.fixed_costs for all to authenticated using (public.is_office()) with check (public.is_office());
+create policy materials_all on public.materials for all to authenticated using (public.is_office()) with check (public.is_office());
+create policy mph_read on public.material_price_history for select to authenticated using (public.is_office());
+create policy gas_all on public.gas_settings for all to authenticated using (public.is_office()) with check (public.is_office());
+create policy recipes_all on public.recipes for all to authenticated using (public.is_office()) with check (public.is_office());
+create policy recipe_lines_all on public.recipe_lines for all to authenticated using (public.is_office()) with check (public.is_office());
+
+create policy menu_read on public.menu_items for select to authenticated using (public.my_role() is not null);
+create policy menu_insert on public.menu_items for insert to authenticated with check (public.is_office());
+create policy menu_update on public.menu_items for update to authenticated using (public.is_office()) with check (public.is_office());
+create policy menu_delete on public.menu_items for delete to authenticated using (public.is_office());
+create policy components_all on public.menu_item_components for all to authenticated using (public.is_office()) with check (public.is_office());
+create policy menu_history_read on public.menu_price_history for select to authenticated using (public.is_admin());
+
+-- Records below are written only by the guarded functions, never directly.
+create policy movements_read on public.stock_movements for select to authenticated using (public.is_admin());
+create policy shifts_read on public.shifts for select to authenticated using (public.is_admin() or cashier_id = auth.uid());
+create policy sales_read on public.sales for select to authenticated using (public.is_admin() or cashier_id = auth.uid());
+create policy sale_lines_read on public.sale_lines for select to authenticated using (
+  exists (select 1 from public.sales s where s.id = sale_id and (public.is_admin() or s.cashier_id = auth.uid())));
+
+create policy expenses_read on public.expenses for select to authenticated using (public.is_office());
+create policy expenses_insert on public.expenses for insert to authenticated with check (public.is_office());
+create policy expenses_update on public.expenses for update to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy expenses_delete on public.expenses for delete to authenticated using (public.is_admin());
+
+create policy capital_all on public.capital_entries for all to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy staff_all on public.staff for all to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy advances_read on public.salary_advances for select to authenticated using (public.is_admin());
+create policy advances_insert on public.salary_advances for insert to authenticated with check (public.is_admin() and recovered_run is null);
+create policy advances_delete on public.salary_advances for delete to authenticated using (public.is_admin() and recovered_run is null);
+create policy runs_read on public.pay_runs for select to authenticated using (public.is_admin());
+create policy runs_delete on public.pay_runs for delete to authenticated using (public.is_admin() and status = 'draft');
+create policy run_lines_read on public.pay_run_lines for select to authenticated using (public.is_admin());
+create policy run_lines_update on public.pay_run_lines for update to authenticated
+  using (public.is_admin() and exists (select 1 from public.pay_runs r where r.id = run_id and r.status = 'draft'))
+  with check (public.is_admin());
+create policy audit_read on public.audit_log for select to authenticated using (public.is_admin());
+
+-- ---------- Privileges -------------------------------------------------
+revoke all on all tables in schema public from anon, public;
+revoke all on all sequences in schema public from anon, public;
+revoke execute on all functions in schema public from anon, public;
+revoke all on schema private from anon, authenticated, public;
+revoke all on all tables in schema private from anon, authenticated, public;
+revoke execute on all functions in schema private from anon, authenticated, public;
+
+revoke all on all tables in schema public from authenticated;
+grant usage on schema public to authenticated;
+grant select on public.profiles, public.settings, public.material_price_history, public.menu_price_history,
+  public.stock_movements, public.shifts, public.sales, public.salary_advances, public.pay_runs, public.pay_run_lines,
+  public.audit_log, public.stock_levels, public.stock_history to authenticated;
+grant update (business_name, address, phone, receipt_footer, gas_price_per_kg, target_markup_pct) on public.settings to authenticated;
+grant select, insert, update, delete on public.fixed_costs, public.gas_settings, public.recipes, public.recipe_lines,
+  public.menu_items, public.menu_item_components, public.expenses, public.capital_entries, public.staff to authenticated;
+-- Stock quantity and average cost can never be typed in directly
+grant select, delete on public.materials to authenticated;
+grant insert (name, kind, purchase_unit, purchase_price, units_per_purchase, base_unit, reorder_level, price_estimated, active) on public.materials to authenticated;
+grant update (name, kind, purchase_unit, purchase_price, units_per_purchase, base_unit, reorder_level, price_estimated, active) on public.materials to authenticated;
+-- Unit cost on a sale line stays hidden from the till
+grant select (id, sale_id, menu_item_id, name, quantity, unit_price, line_total) on public.sale_lines to authenticated;
+grant insert (staff_id, advance_date, amount, account), delete on public.salary_advances to authenticated;
+grant delete on public.pay_runs to authenticated;
+grant update (days_worked, gross, bonus, deductions) on public.pay_run_lines to authenticated;
+grant execute on all functions in schema public to authenticated;

@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+/* Brand colours taken from the Muster Wraps logo */
+@theme {
+  --color-brand: #f0801a;
+  --color-brand-dark: #d96c0c;
+  --color-wrap: #b3200e;
+  --color-ring: #1f7a4d;
+  --color-ink: #0c0c0d;
+  --color-cream: #fff9f2;
+  --color-amber: #f6b21a;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html { -webkit-text-size-adjust: 100%; }
+body { background: var(--color-cream); color: var(--color-ink); font-size: 16px; }
+button, a, input, select, textarea { touch-action: manipulation; }
+input, select, textarea { font-size: 16px; } /* stops iOS zooming into fields */
+:focus-visible { outline: 3px solid var(--color-brand); outline-offset: 2px; }
+.pb-safe { padding-bottom: env(safe-area-inset-bottom); }
+.tabular { font-variant-numeric: tabular-nums; }
+
+/* Printing: only the element marked .print-area is printed (receipts, statements, payslips). */
+.print-area { display: none; }
+@media print {
+  body { background: #fff; }
+  body > * { display: none !important; }
+  body > .print-area { display: block !important; }
+  .no-print { display: none !important; }
+}

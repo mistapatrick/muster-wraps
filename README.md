@@ -1,0 +1,321 @@
+# Muster Wraps Business App: Installation Guide
+
+The whole setup is done in your web browser, on three websites. You do not install or run anything on the
+laptop, and you do not need the Terminal.
+
+| Website | What it does for the app | Cost |
+| --- | --- | --- |
+| **Supabase** | The database: stores sales, stock, staff, prices and logins | Free plan |
+| **GitHub** | Holds the app's code | Free |
+| **Vercel** | Runs the app on the internet and gives it a web address | Free plan |
+
+When you finish, the app lives at a web address such as `https://muster-wraps-app.vercel.app`. Staff open that
+address in Chrome on their phones and sign in. That is all they ever do.
+
+## Before you start
+
+- **Time:** about 45 minutes.
+- **You need:** the file `muster-wraps-app.zip`, a GitHub account (create one at <https://github.com/signup> if
+  needed), and a notebook or password manager for passwords.
+- **There is no `index.html`, and that is normal.** The files in the zip are the app's source code. Vercel
+  turns them into the working app. You never open them yourself.
+- **Button names:** Supabase, GitHub and Vercel rename buttons from time to time. If a name here differs
+  slightly from what you see, choose the closest match.
+
+**First, unzip the file.** Open the **Files** app, go to **Downloads**, right-click `muster-wraps-app.zip` and
+choose **Extract** (or **Extract Here**). A folder named `muster-wraps-app` appears. Leave it there.
+
+---
+
+## Part A. Supabase: create the database (15 minutes)
+
+### A1. Create an account and a project
+
+1. Go to <https://supabase.com> and click **Start your project**. Sign in with your GitHub account.
+2. Click **New project**.
+3. **Name:** type `muster-wraps`.
+4. **Database password:** click **Generate a password**, copy it, and save it in your notebook.
+5. **Region:** choose the one closest to Nigeria in the list (a Europe or Africa region).
+6. Click **Create new project** and wait about two minutes until the project page opens.
+
+### A2. Build the tables (file 1 of 2)
+
+1. In the **Files** app, open **Downloads > muster-wraps-app > supabase**.
+2. Right-click **01_schema.sql** and choose **Open With > Text Editor**.
+3. Press **Ctrl+A** (select all), then **Ctrl+C** (copy). Close the Text Editor.
+4. In Supabase, click **SQL Editor** in the left menu. An empty query box opens.
+5. Click inside the box and press **Ctrl+V** to paste.
+6. Click the green **Run** button.
+
+**You should see:** `Success. No rows returned`.
+**If Supabase shows a warning** and asks you to confirm, choose to run the query. The file is safe.
+**If you see a red error**, stop. Delete the project (Project Settings > General > Delete project) and start
+A1 again, making sure you copy the whole file.
+
+### A3. Load the menu and prices (file 2 of 2)
+
+Click the **+** in the SQL Editor to open a **new** empty query box. Then repeat A2 with the file **02_seed.sql**.
+
+**You should see:** `Success. No rows returned`.
+
+Run each file **once only**.
+
+### A4. Check the data arrived
+
+Click **Table Editor** in the left menu, then click **menu_items**.
+
+**You should see:** 25 rows, including Jollof Rice with a price of 1000.
+
+### A5. Stop strangers from creating accounts
+
+1. Click **Authentication** in the left menu, then **Sign In / Providers**.
+2. Switch **Allow new users to sign up** to **off**.
+3. Click **Save changes**.
+
+### A6. Find your three keys
+
+Click **Project Settings** (the gear icon), then **API Keys**. Leave this tab open. You will copy three
+values from it in Part C.
+
+| Value | Where it is |
+| --- | --- |
+| **Project URL** | Click the **Connect** button at the top of the page. Looks like `https://abcdefgh.supabase.co` |
+| **Publishable key** | On the API Keys page. Starts with `sb_publishable_` |
+| **Secret key** | On the API Keys page. Starts with `sb_secret_`. Use its copy button |
+
+If the page shows "anon" and "service_role" keys instead, those work too: anon is the publishable key and
+service_role is the secret key.
+
+**The secret key opens the whole database. Never send it to anyone or post it anywhere.**
+
+---
+
+## Part B. GitHub: upload the code (10 minutes)
+
+### B1. Create an empty private repository
+
+1. Go to <https://github.com> and sign in.
+2. Click the **+** at the top right, then **New repository**.
+3. **Repository name:** type `muster-wraps-app`.
+4. Choose **Private**.
+5. Leave everything else as it is. Do **not** tick "Add a README file".
+6. Click **Create repository**.
+
+### B2. Upload the files
+
+1. On the page that opens, find the line "Get started by creating a new file or **uploading an existing file**" and click **uploading an existing file**.
+2. In the **Files** app, open **Downloads > muster-wraps-app**. You should see `package.json`, `README.md` and the folders `public`, `scripts`, `src` and `supabase`. If you see only another folder named `muster-wraps-app`, open that one.
+3. Press **Ctrl+A** to select everything in that folder.
+4. Drag the selection into the browser, onto the box that says "Drag files here".
+5. Wait until the files are listed under the box (about 55 files).
+6. Scroll down and click the green **Commit changes** button.
+
+**You should see:** the repository page listing `public`, `scripts`, `src`, `supabase` and `package.json`.
+
+**Check this:** `package.json` must be in that first list. If the list shows only one folder named
+`muster-wraps-app`, you dragged the folder itself instead of its contents. See "If something goes wrong".
+
+---
+
+## Part C. Vercel: put the app online (10 minutes)
+
+### C1. Create a Vercel account
+
+Go to <https://vercel.com/signup>, choose **Hobby**, and click **Continue with GitHub**.
+
+### C2. Import the code
+
+1. Click **Add New...** then **Project**.
+2. Find **muster-wraps-app** in the list and click **Import**. If it is not listed, click **Adjust GitHub App Permissions** and allow Vercel to see the repository.
+
+### C3. Give Vercel the three keys
+
+Open the **Environment Variables** section. Add three entries. For each one, type the **Key** exactly as
+shown, paste the **Value** from the Supabase tab (A6), and click **Add**.
+
+| Key (type exactly) | Value (paste from Supabase) |
+| --- | --- |
+| `NEXT_PUBLIC_SUPABASE_URL` | Project URL |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Publishable key |
+| `SUPABASE_SERVICE_ROLE_KEY` | Secret key |
+
+### C4. Deploy
+
+Click **Deploy** and wait one to three minutes.
+
+**You should see:** a "Congratulations" page with a picture of the Muster Wraps login screen. Click
+**Continue to Dashboard**. Your app's address is under **Domains**, for example
+`https://muster-wraps-app.vercel.app`. Write it down. This is the address staff will use.
+
+### C5. Tell Supabase the app's address
+
+1. In Supabase click **Authentication**, then **URL Configuration**.
+2. In **Site URL**, paste your Vercel address and click **Save changes**.
+
+---
+
+## Part D. Create the logins (10 minutes)
+
+### D1. Create your own login in Supabase
+
+1. In Supabase click **Authentication**, then **Users**.
+2. Click **Add user**, then **Create new user**.
+3. Type your email address and a password of at least 10 characters. Write the password down.
+4. Leave **Auto Confirm User** ticked.
+5. Click **Create user**.
+
+### D2. Make that login the Super Admin
+
+1. Click **SQL Editor**, then the **+** for a new empty query box.
+2. Copy the grey box below and paste it in.
+3. Replace `PUT-YOUR-EMAIL-HERE` with the email from D1. Keep the quotation marks around it.
+4. Click **Run**.
+
+```sql
+update public.profiles
+   set role = 'super_admin', active = true, full_name = 'Developer'
+ where id = (select id from auth.users where lower(email) = lower('PUT-YOUR-EMAIL-HERE'))
+returning full_name, role, active;
+```
+
+**You should see:** one row reading `Developer`, `super_admin`, `true`.
+**If you see** "No rows returned", the email does not match the one in D1. Correct it and click Run again.
+
+### D3. Sign in to the app
+
+Open your Vercel address (C4) in the browser and sign in with the email and password from D1.
+
+**You should see:** the Muster Wraps dashboard.
+
+### D4. Create the other four logins inside the app
+
+1. Tap **More**, then **User Accounts**, then **+ Add**.
+2. Fill in the name, an email, a password of at least 10 characters, and the role. The email is only a username; nothing is sent to it.
+3. Tap **Create account**.
+
+Do this four times:
+
+| Role to choose | For |
+| --- | --- |
+| Admin | Mrs Jessica Yahaya |
+| Cashier | The person recording sales |
+| Storekeeper | The person managing the store |
+| Data Entry | The person entering menu, prices and expenses |
+
+Write down each email and password and hand them over privately.
+
+---
+
+## Part E. First walk-through (15 minutes)
+
+Use the Vercel address on a phone or the laptop. Sign in as each account, in this order:
+
+| Sign in as | Do this |
+| --- | --- |
+| Admin | More > Opening Balances and Capital. Enter cash at hand, bank balance, equipment and opening stock |
+| Data Entry | Entry > Raw Material Prices. Correct any price marked "Estimate" |
+| Storekeeper | Receive some goods, then Issue to Kitchen |
+| Cashier | Tap menu items, complete a sale, look at the receipt, then Close Shift |
+| Admin | Look at the Dashboard and Reports |
+
+This walk-through is the first real test of the app against Supabase. If anything fails, note the screen you
+were on and the exact message shown.
+
+---
+
+## Part F. Phones, printer and updates
+
+### F1. Put the app icon on each phone
+
+On each Android phone: open the Vercel address in Chrome, tap the **three dots** at the top right, tap
+**Add to Home screen**, then **Install**. The app now opens full screen from a Muster Wraps icon.
+
+### F2. Receipt printer (80mm)
+
+- **Bluetooth printer with an Android phone:** install the printer maker's print service app from the Play Store, pair the printer in the phone's Bluetooth settings, then tap **Print** on a receipt and choose the printer.
+- **USB printer with a laptop:** install the printer's driver, choose 80mm paper, and set Margins to **None** in the print window.
+- **No printer yet:** tap **Share** on the receipt to send it by WhatsApp.
+
+### F3. Updating the app later
+
+When you receive changed files: open the repository on GitHub, click **Add file > Upload files**, drag the
+new files in (keeping the same folders), and click **Commit changes**. Vercel puts the new version online by
+itself in about two minutes.
+
+### F4. Keeping the data safe
+
+- The free Supabase plan keeps no automatic backups, and it pauses a project after a week with no activity. Daily use prevents the pause.
+- A weekly backup needs a developer and one Terminal command. It is described in the developer notes at the end.
+- As far as I know, Vercel intends the Hobby plan for personal, non-commercial use. It is fine for testing. Read Vercel's current terms before the restaurant depends on it every day.
+
+---
+
+## If something goes wrong
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| Red error when running `01_schema.sql` | The file was not copied whole, or was run twice | Delete the Supabase project and redo Part A |
+| GitHub shows only one folder named `muster-wraps-app` | The folder was dragged instead of its contents | In Vercel, during C2, click **Edit** next to **Root Directory** and choose `muster-wraps-app`. Or delete the repository and redo Part B |
+| Vercel says "No Next.js version detected" or the build fails | Same cause as the row above | Same fix |
+| The login page says the app is not connected | The three keys are missing or misspelled in Vercel | Vercel > your project > Settings > Environment Variables. Correct them, then Deployments > three dots > Redeploy |
+| "Wrong email or password" | Typing mistake | Check the email and password. A Super Admin can reset passwords under More > User Accounts |
+| "Your account is not active yet" | Step D2 was skipped or the email did not match | Redo D2 |
+| User Accounts page will not load, or creating an account fails | The secret key is missing or wrong in Vercel | Fix `SUPABASE_SERVICE_ROLE_KEY` as in the fourth row |
+| "You do not have permission" | That role is not allowed in that area | Nothing. The database is doing its job |
+| Signed out unexpectedly | 15 minutes without activity (every role except Cashier) | Sign in again |
+| Receipt prints on a full page | Wrong paper size | Choose the 80mm printer and set Margins to None |
+
+---
+
+## Developer notes (optional)
+
+Nothing in this section is needed to install or use the app.
+
+**Stack:** Next.js 15 (App Router), TypeScript, Tailwind CSS 4, Supabase (Postgres and Auth).
+
+**Roles:** Super Admin, Admin, Cashier, Storekeeper, Data Entry (which can also do every storekeeper task).
+All but the Cashier are signed out after 15 minutes idle.
+
+| Area | Where |
+| --- | --- |
+| Tables, security rules, business functions | `supabase/01_schema.sql` |
+| Starting data from the spreadsheets | `supabase/02_seed.sql` |
+| First Super Admin (step D2) | `supabase/03_first_admin.sql` |
+| Database checks used in development | `supabase/tests/` (plain Postgres only, never on Supabase) |
+| Session refresh, login redirect, idle timeout, Content-Security-Policy | `src/middleware.ts` |
+| Roles and navigation | `src/lib/roles.ts` |
+| Input validation shared by all forms | `src/lib/schemas.ts` |
+| Screens | `src/app/(app)/...` |
+| Creating logins, resetting passwords (server only) | `src/app/api/admin/users/route.ts` |
+
+**Running it on a laptop (for development only).** Needs Node.js 20.9 or newer.
+
+```bash
+npm install
+npm run setup          # asks for the three Supabase values and writes .env.local
+npm run create-users   # optional: creates the five logins from the Terminal
+npm run dev            # http://localhost:3000
+```
+
+**Weekly backup.** In Supabase click Connect, copy the Session pooler connection string, insert the database
+password, then:
+
+```bash
+pg_dump "CONNECTION-STRING" --schema=public --no-owner -Fc -f muster-backup-$(date +%F).dump
+```
+
+**Key rules, all enforced in the database**
+
+- Cost per unit = (ingredients at current prices + gas + fixed lines + sub-recipes) divided by batch yield.
+- Sales are created only by `create_sale`, which reads prices from the database, stores the unit cost at the time of sale and takes resale items out of stock.
+- Stock changes only through `receive_stock`, `issue_stock` and `count_stock`, valued at weighted average cost.
+- Statements are calculated from the source records. Recipe costs are a pricing guide and never enter the accounts.
+- The audit log is written by triggers.
+
+**Tested:** the database on PostgreSQL 16 as each of the five roles; a clean install and production build
+from the zip; every screen opened in Chrome at phone and desktop size against recorded data.
+**Not yet tested:** the app against a live Supabase project, and the click-by-click steps on the Supabase,
+GitHub and Vercel websites. Part E is that test.
+
+**Not built yet:** two-step login for admins; scheduled automatic backups; offline queueing of sales;
+customer or supplier credit; PAYE and pension; depreciation of equipment.
