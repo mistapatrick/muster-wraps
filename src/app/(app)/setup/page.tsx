@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
 import { dateOnly, errorText, naira, num, today } from '@/lib/format'
 import { amountSchema, capitalSchema, firstError, qtySchema } from '@/lib/schemas'
+import { useRequestRef } from '@/lib/ref'
 import type { Account, Material } from '@/lib/types'
 import { Badge, Button, Card, Empty, Field, Input, Loaded, NumberInput, PageTitle, q, Select, useLoad, useToast } from '@/components/ui'
 
@@ -26,12 +27,14 @@ export default function SetupPage() {
   const [f, setF] = useState({ type: 'opening_balance' as CapType, account: 'cash' as Account, amount: '', description: '', entry_date: today() })
   const [s, setS] = useState({ id: '', units: '', value: '' })
   const [busy, setBusy] = useState(false)
+  const req = useRequestRef()
+  const stockReq = useRequestRef()
 
   async function saveEntry() {
     const { data: v, error: invalid } = firstError(capitalSchema, { ...f, account: f.type === 'equipment_opening' ? null : f.account })
     if (!v) return toast(invalid!, 'error')
     setBusy(true)
-    try { await q(supabase().from('capital_entries').insert(v)); toast('Recorded'); setF({ ...f, amount: '', description: '' }); reload() }
+    try { await q(supabase().from('capital_entries').upsert({ ...v, client_ref: req.refFor(v) }, { onConflict: 'client_ref', ignoreDuplicates: true })); req.reset(); toast('Recorded'); setF({ ...f, amount: '', description: '' }); reload() }
     catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
   }
   async function saveStock() {
@@ -39,7 +42,9 @@ export default function SetupPage() {
     if (!s.id || a.error || b.error) return toast(a.error ?? b.error ?? 'Choose an item', 'error')
     setBusy(true)
     try {
-      await q(supabase().rpc('receive_stock', { p_material: s.id, p_purchase_units: a.data, p_amount: b.data, p_account: 'cash', p_supplier: '', p_opening: true }))
+      const details = { p_material: s.id, p_purchase_units: a.data, p_amount: b.data, p_account: 'cash', p_supplier: '', p_opening: true }
+      await q(supabase().rpc('receive_stock', { ...details, p_ref: stockReq.refFor(details) }))
+      stockReq.reset()
       toast('Opening stock recorded'); setS({ id: '', units: '', value: '' }); reload()
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
   }

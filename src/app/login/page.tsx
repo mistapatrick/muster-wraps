@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
 import { loginSchema, firstError } from '@/lib/schemas'
 import { Button, Field, Input } from '@/components/ui'
+import PoweredBy from '@/components/PoweredBy'
 
 export default function LoginPage() {
   const [email, setEmail] = useState('')
@@ -53,7 +54,7 @@ export default function LoginPage() {
         <form onSubmit={submit} className="space-y-4 rounded-3xl bg-white p-5" noValidate>
           {!configured ? (
             <p className="rounded-xl bg-amber-100 p-3 text-sm text-amber-900">
-              The app is not connected to Supabase yet. Add the keys to <code>.env.local</code> (see README.md), then restart.
+              The app is not connected to Supabase yet. Add the three Supabase keys in Vercel (Settings &gt; Environment Variables), then redeploy.
             </p>
           ) : null}
           {notice ? <p className="rounded-xl bg-orange-50 p-3 text-sm text-orange-900">{notice}</p> : null}
@@ -67,6 +68,7 @@ export default function LoginPage() {
           <Button type="submit" size="lg" className="w-full" busy={busy} disabled={!configured}>Sign in</Button>
         </form>
         <p className="mt-4 text-center text-xs text-neutral-400">Forgot your password? Ask the admin to reset it.</p>
+        <div className="mt-6"><PoweredBy dark /></div>
       </div>
     </main>
   )

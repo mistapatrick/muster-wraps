@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
-import { naira, num, pct } from '@/lib/format'
+import { dateTime, naira, num, pct } from '@/lib/format'
 import { Button, Card, Loaded, q, Segmented, useLoad } from '@/components/ui'
 import { useProfile } from '@/components/AppShell'
 
@@ -22,6 +22,8 @@ interface Dash {
     low_stock: { name: string; stock_qty: number; base_unit: string }[]; pending_voids: number
     shift_differences: { cashier: string; difference: number }[]; price_changes: { name: string; old_price: number; new_price: number; by: string | null }[]
     stock_adjustments: { name: string; quantity: number; base_unit: string; cost: number }[]
+    handover_differences?: { cashier: string; from: string | null; difference: number }[]
+    open_too_long?: { cashier: string; opened_at: string }[]
   }
 }
 
@@ -51,7 +53,7 @@ export default function DashboardPage() {
   const need = d?.break_even.meals_needed ?? null
   const progress = d && need ? Math.min(100, (Number(d.meals_today) / need) * 100) : 0
   const att = d?.attention
-  const attentionCount = att ? att.low_stock.length + Number(att.pending_voids) + att.shift_differences.length + att.price_changes.length + att.stock_adjustments.length + (d?.margins.below_target.length ?? 0) : 0
+  const attentionCount = att ? att.low_stock.length + Number(att.pending_voids) + att.shift_differences.length + att.price_changes.length + att.stock_adjustments.length + (att.handover_differences?.length ?? 0) + (att.open_too_long?.length ?? 0) + (d?.margins.below_target.length ?? 0) : 0
   const hide = (v: string) => (quiz ? '? ? ?' : v)
 
   return (
@@ -112,6 +114,8 @@ export default function DashboardPage() {
               {attentionCount && att ? (
                 <ul className="divide-y divide-neutral-100 text-sm">
                   {Number(att.pending_voids) > 0 ? <li className="py-2"><Link href="/approvals" className="font-semibold text-wrap underline">{att.pending_voids} void request{Number(att.pending_voids) === 1 ? '' : 's'} waiting for your decision</Link></li> : null}
+                  {(att.open_too_long ?? []).map((s, i) => <li key={'o' + i} className="py-2"><Link href="/approvals" className="font-semibold text-wrap underline">{s.cashier}&apos;s shift has been open since {dateTime(s.opened_at)}. Close it from Approvals</Link></li>)}
+                  {(att.handover_differences ?? []).map((s, i) => <li key={'h' + i} className="tabular py-2">Handover {Number(s.difference) < 0 ? 'short' : 'over'} by <b>{naira(Math.abs(Number(s.difference)))}</b> when {s.cashier} took the till{s.from ? ` from ${s.from}` : ''}</li>)}
                   {att.shift_differences.map((s, i) => <li key={'s' + i} className="tabular py-2">Till {Number(s.difference) < 0 ? 'short' : 'over'} by <b>{naira(Math.abs(Number(s.difference)))}</b> ({s.cashier})</li>)}
                   {att.low_stock.map((s) => <li key={'l' + s.name} className="tabular py-2">Low stock: <b>{s.name}</b>, {num(s.stock_qty)} {s.base_unit} left</li>)}
                   {att.stock_adjustments.map((s, i) => <li key={'a' + i} className="tabular py-2">Stock count: <b>{s.name}</b> {Number(s.quantity) < 0 ? 'short' : 'over'} by {num(Math.abs(Number(s.quantity)))} {s.base_unit} ({naira(Math.abs(Number(s.cost)))})</li>)}

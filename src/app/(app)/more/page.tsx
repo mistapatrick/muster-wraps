@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { canOpen, MORE_LINKS } from '@/lib/roles'
 import { PageTitle } from '@/components/ui'
 import { useProfile } from '@/components/AppShell'
+import PoweredBy from '@/components/PoweredBy'
 
 export default function MorePage() {
   const profile = useProfile()
@@ -18,6 +19,7 @@ export default function MorePage() {
           </Link>
         ))}
       </div>
+      <div className="mt-8 rounded-2xl border border-neutral-200 bg-white p-4"><PoweredBy /></div>
     </>
   )
 }

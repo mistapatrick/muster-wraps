@@ -215,7 +215,7 @@ Use the Vercel address on a phone or the laptop. Sign in as each account, in thi
 | Admin | More > Opening Balances and Capital. Enter cash at hand, bank balance, equipment and opening stock |
 | Data Entry | Entry > Raw Material Prices. Correct any price marked "Estimate" |
 | Storekeeper | Receive some goods, then Issue to Kitchen |
-| Cashier | Tap menu items, complete a sale, look at the receipt, then Close Shift |
+| Cashier | Open Shift (count the cash in the till), tap menu items, complete a sale, look at the receipt, then Close Shift |
 | Admin | Look at the Dashboard and Reports |
 
 This walk-through is the first real test of the app against Supabase. If anything fails, note the screen you
@@ -236,11 +236,30 @@ On each Android phone: open the Vercel address in Chrome, tap the **three dots**
 - **USB printer with a laptop:** install the printer's driver, choose 80mm paper, and set Margins to **None** in the print window.
 - **No printer yet:** tap **Share** on the receipt to send it by WhatsApp.
 
-### F3. Updating the app later
+### F3. Installing an update
 
-When you receive changed files: open the repository on GitHub, click **Add file > Upload files**, drag the
-new files in (keeping the same folders), and click **Commit changes**. Vercel puts the new version online by
-itself in about two minutes.
+An update can have two parts: a database script (a file in `supabase` starting with `04_`, `05_` and so on) and
+changed app files. Do it outside opening hours, and do both parts one straight after the other.
+
+1. **Database first.** In Supabase open **SQL Editor**, click **+** for a new query box, paste the whole of the
+   new script (for example `04_update_shift_opening.sql`) and click **Run**. You should see a line ending in
+   "installed". Run each update script once.
+2. **Then the app files.** Unzip the new zip. On GitHub open the repository, click **Add file > Upload files**,
+   open the unzipped `muster-wraps-app` folder, press **Ctrl+A**, drag everything onto the upload box, and click
+   **Commit changes**. Files with the same name are replaced; nothing else is touched.
+3. Wait about two minutes for Vercel to put the new version online, then reload the app on each phone.
+
+A **new** Supabase project set up from the latest `01_schema.sql` already includes every update. Skip the
+`04_` and later scripts in that case.
+
+### Update history
+
+| Date | Script to run | What changed |
+| --- | --- | --- |
+| 16 Nov 2026 | `04_update_shift_opening.sql` | Cashiers open a shift by counting the float; handover check between cashiers; admin can close a forgotten shift; "Powered by Business Labs" support line |
+| 17 Nov 2026 | `05_update_safe_retries.sql` | Safe retries: a sale, delivery, issue, shift, expense, advance or capital entry is never recorded twice when a reply is lost and the user taps again |
+
+Run the update scripts **in order** (04 before 05). If you ever run 04 again, run 05 again straight after it.
 
 ### F4. Keeping the data safe
 
@@ -255,6 +274,9 @@ itself in about two minutes.
 | What you see | What it means | What to do |
 | --- | --- | --- |
 | Red error when running `01_schema.sql` | The file was not copied whole, or was run twice | Delete the Supabase project and redo Part A |
+| Cashier sees "Open your shift first" | The shift has not been opened today | Tap **Shift**, count the till, tap **Open Shift** |
+| After an update, opening a shift fails with "function ... does not exist" | The database script for the update was not run | Run the `04_` script in the Supabase SQL Editor (F3, step 1) |
+| After an update, selling or saving fails with "function ... does not exist" or "could not find the function" | Update 2 was not run | Run `05_update_safe_retries.sql` in the Supabase SQL Editor |
 | GitHub shows only one folder named `muster-wraps-app` | The folder was dragged instead of its contents | In Vercel, during C2, click **Edit** next to **Root Directory** and choose `muster-wraps-app`. Or delete the repository and redo Part B |
 | Vercel says "No Next.js version detected" or the build fails | Same cause as the row above | Same fix |
 | The login page says the app is not connected | The three keys are missing or misspelled in Vercel | Vercel > your project > Settings > Environment Variables. Correct them, then Deployments > three dots > Redeploy |
@@ -281,6 +303,10 @@ All but the Cashier are signed out after 15 minutes idle.
 | Tables, security rules, business functions | `supabase/01_schema.sql` |
 | Starting data from the spreadsheets | `supabase/02_seed.sql` |
 | First Super Admin (step D2) | `supabase/03_first_admin.sql` |
+| Update 1: shift opening and handover, for databases set up before 16 Nov 2026 | `supabase/04_update_shift_opening.sql` (frozen as shipped) |
+| Update 2: safe retries, for databases set up before 17 Nov 2026 | `supabase/05_update_safe_retries.sql` (generated from `01_schema.sql`) |
+| Safe-retry references in the app | `src/lib/ref.ts` |
+| Support line text and number | `src/lib/brand.ts` |
 | Database checks used in development | `supabase/tests/` (plain Postgres only, never on Supabase) |
 | Session refresh, login redirect, idle timeout, Content-Security-Policy | `src/middleware.ts` |
 | Roles and navigation | `src/lib/roles.ts` |
@@ -311,6 +337,18 @@ pg_dump "CONNECTION-STRING" --schema=public --no-owner -Fc -f muster-backup-$(da
 - Stock changes only through `receive_stock`, `issue_stock` and `count_stock`, valued at weighted average cost.
 - Statements are calculated from the source records. Recipe costs are a pricing guide and never enter the accounts.
 - The audit log is written by triggers.
+
+**Security review (17 Nov 2026)**
+
+| Area | Finding | Status |
+| --- | --- | --- |
+| SQL injection | No SQL is built from user input. The app talks to the database only through the Supabase client (parameterised) and typed database functions. The one dynamic statement is an install-time loop over table names quoted with `%I`. Every `security definer` function fixes its `search_path` | No issue |
+| HTML and script injection | Nothing renders raw HTML; React escapes all text; redirects go to fixed paths only; the Content-Security-Policy allows only scripts carrying a per-request nonce. Tested in Chrome with HTML and script planted in a menu name and the receipt footer: shown as plain text, nothing ran | No issue |
+| Idempotency: lost replies | A sale or stock delivery retried after a lost reply was recorded twice (reproduced) | Fixed: request references (`request_log`, `src/lib/ref.ts`) on sales, receive, issue, opening stock, open and close shift, admin close, expenses, advances and capital entries |
+| Idempotency: repeated decisions | Approving a void, a void request or a pay run a second time raised an error | Fixed: a repeat is accepted quietly and changes nothing |
+| Idempotency: setup scripts | `01_schema.sql` could stop half-way and leave a broken database | Fixed: it now runs as one transaction. `02` was already one transaction. `03`, `04` and `05` are safe to run twice |
+| Remaining, low | Retrying a new menu item, material, recipe or staff record after a lost reply shows "That name already exists" (the first save did work); a retried recipe line can appear twice and is removed with its ✕ | Accepted |
+| Remaining, low | Text fields refuse `<` and `>` in the browser only. This is extra; the real protection is React's escaping. Any future export (CSV, email) must escape text too | Accepted |
 
 **Tested:** the database on PostgreSQL 16 as each of the five roles; a clean install and production build
 from the zip; every screen opened in Chrome at phone and desktop size against recorded data.

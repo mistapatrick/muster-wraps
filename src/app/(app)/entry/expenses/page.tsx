@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
 import { dateOnly, errorText, naira, today } from '@/lib/format'
 import { expenseSchema, firstError } from '@/lib/schemas'
+import { useRequestRef } from '@/lib/ref'
 import type { Account, Expense } from '@/lib/types'
 import { Badge, Button, Card, Empty, Field, Input, Loaded, Modal, NumberInput, PageTitle, q, Select, Toggle, useLoad, useToast } from '@/components/ui'
 import { useProfile } from '@/components/AppShell'
@@ -24,6 +25,7 @@ export default function ExpensesPage() {
   })
   const [form, setForm] = useState<ReturnType<typeof blank> | null>(null)
   const [busy, setBusy] = useState(false)
+  const req = useRequestRef()
   const set = (patch: Partial<ReturnType<typeof blank>>) => setForm((f) => (f ? { ...f, ...patch } : f))
 
   async function save() {
@@ -35,7 +37,9 @@ export default function ExpensesPage() {
     if (!v) return toast(invalid!, 'error')
     setBusy(true)
     try {
-      await q(supabase().from('expenses').insert(v))
+      // A repeat of the same expense with the same reference is ignored by the database.
+      await q(supabase().from('expenses').upsert({ ...v, client_ref: req.refFor(v) }, { onConflict: 'client_ref', ignoreDuplicates: true }))
+      req.reset()
       toast('Expense recorded'); setForm(null); reload()
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
   }

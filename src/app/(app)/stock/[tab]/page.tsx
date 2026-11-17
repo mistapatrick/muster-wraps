@@ -6,6 +6,7 @@ import { useMemo, useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
 import { dateTime, errorText, num } from '@/lib/format'
 import { amountSchema, firstError, qtySchema } from '@/lib/schemas'
+import { useRequestRef } from '@/lib/ref'
 import type { Account, StockLevel } from '@/lib/types'
 import { Badge, Button, Card, Empty, Field, Input, Loaded, NumberInput, PageTitle, q, SearchBox, Select, useLoad, useToast } from '@/components/ui'
 
@@ -92,6 +93,7 @@ function ItemSelect({ items, value, onChange }: { items: StockLevel[]; value: st
 
 function Receive({ items, done }: { items: StockLevel[]; done: () => void }) {
   const toast = useToast()
+  const req = useRequestRef()
   const [id, setId] = useState(''); const [units, setUnits] = useState(''); const [amount, setAmount] = useState('')
   const [account, setAccount] = useState<Account>('cash'); const [supplier, setSupplier] = useState(''); const [busy, setBusy] = useState(false)
   const item = items.find((m) => m.id === id)
@@ -101,7 +103,9 @@ function Receive({ items, done }: { items: StockLevel[]; done: () => void }) {
     if (a.error || b.error) return toast(a.error ?? b.error!, 'error')
     setBusy(true)
     try {
-      const added = await q<number>(supabase().rpc('receive_stock', { p_material: id, p_purchase_units: a.data, p_amount: b.data, p_account: account, p_supplier: supplier.trim() }))
+      const details = { p_material: id, p_purchase_units: a.data, p_amount: b.data, p_account: account, p_supplier: supplier.trim() }
+      const added = await q<number>(supabase().rpc('receive_stock', { ...details, p_ref: req.refFor(details) }))
+      req.reset()
       toast(`Received ${num(added)} ${item.base_unit} of ${item.name}`)
       setUnits(''); setAmount(''); setId(''); done()
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
@@ -125,6 +129,7 @@ function Receive({ items, done }: { items: StockLevel[]; done: () => void }) {
 
 function Issue({ items, done }: { items: StockLevel[]; done: () => void }) {
   const toast = useToast()
+  const req = useRequestRef()
   const [lines, setLines] = useState<{ id: string; qty: string }[]>([{ id: '', qty: '' }])
   const [note, setNote] = useState(''); const [busy, setBusy] = useState(false)
   const set = (i: number, patch: Partial<{ id: string; qty: string }>) => setLines((l) => l.map((x, j) => (j === i ? { ...x, ...patch } : x)))
@@ -134,7 +139,9 @@ function Issue({ items, done }: { items: StockLevel[]; done: () => void }) {
     for (const l of filled) { const r = firstError(qtySchema, l.qty); if (r.error) return toast(r.error, 'error') }
     setBusy(true)
     try {
-      const n = await q<number>(supabase().rpc('issue_stock', { p_items: filled.map((l) => ({ material_id: l.id, quantity: Number(l.qty) })), p_note: note.trim() }))
+      const details = { p_items: filled.map((l) => ({ material_id: l.id, quantity: Number(l.qty) })), p_note: note.trim() }
+      const n = await q<number>(supabase().rpc('issue_stock', { ...details, p_ref: req.refFor(details) }))
+      req.reset()
       toast(`${n} item${n === 1 ? '' : 's'} issued to the kitchen`)
       setLines([{ id: '', qty: '' }]); setNote(''); done()
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }

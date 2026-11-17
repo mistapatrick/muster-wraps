@@ -6,6 +6,8 @@ import { errorText, naira } from '@/lib/format'
 import type { MenuItem, PayMethod, SaleReceipt, Settings } from '@/lib/types'
 import { Button, Loaded, Modal, NumberInput, PrintArea, q, Segmented, useLoad, useToast } from '@/components/ui'
 import Receipt, { receiptText } from '@/components/Receipt'
+import OpenShift, { type ShiftSummary } from '@/components/OpenShift'
+import { useRequestRef } from '@/lib/ref'
 
 const CATEGORIES = ['All', 'Meals', 'Soup & Swallow', 'Proteins', 'Pastries', 'Drinks']
 type Cart = Record<string, number>
@@ -13,11 +15,12 @@ type Cart = Record<string, number>
 export default function SellPage() {
   const toast = useToast()
   const { data, loading, error, reload } = useLoad(async () => {
-    const [menu, settings] = await Promise.all([
+    const [menu, settings, shift] = await Promise.all([
       q<MenuItem[]>(supabase().from('menu_items').select('id, name, category, price, sort_order').eq('active', true).order('sort_order').order('name')),
       q<Settings>(supabase().from('settings').select('business_name, address, phone, receipt_footer').eq('id', 1).single()),
+      q<ShiftSummary>(supabase().rpc('shift_summary')),
     ])
-    return { menu, settings }
+    return { menu, settings, shift }
   })
   const [category, setCategory] = useState('All')
   const [cart, setCart] = useState<Cart>({})
@@ -25,6 +28,7 @@ export default function SellPage() {
   const [method, setMethod] = useState<PayMethod>('cash')
   const [tendered, setTendered] = useState('')
   const [busy, setBusy] = useState(false)
+  const saleRef = useRequestRef('mw_sale_ref')
   const [receipt, setReceipt] = useState<SaleReceipt | null>(null)
 
   // The cart is kept on the phone, so a dropped connection or a refresh never loses it.
@@ -58,18 +62,21 @@ export default function SellPage() {
     if (!lines.length) return
     if (method === 'cash' && cash < total) return toast('Cash received is less than the total', 'error')
     setBusy(true)
+    const details = {
+      p_items: lines.map((l) => ({ menu_item_id: l.id, quantity: l.qty })),
+      p_method: method,
+      p_tendered: method === 'cash' ? cash : 0,
+    }
     try {
-      const sale = await q<SaleReceipt>(supabase().rpc('create_sale', {
-        p_items: lines.map((l) => ({ menu_item_id: l.id, quantity: l.qty })),
-        p_method: method,
-        p_tendered: method === 'cash' ? cash : 0,
-      }))
+      // Same cart and payment as a failed attempt = same reference, so a retry never records the sale twice.
+      const sale = await q<SaleReceipt>(supabase().rpc('create_sale', { ...details, p_ref: saleRef.refFor(details) }))
+      saleRef.reset()
       setReceipt(sale)
       setCart({})
       setTendered('')
       setOpen(false)
     } catch (e) {
-      toast(errorText(e) + ' The cart is saved; tap Complete Sale to retry.', 'error')
+      toast(errorText(e) + ' The cart is saved. Tap Complete Sale again without changing anything; it will not be recorded twice.', 'error')
     } finally {
       setBusy(false)
     }
@@ -85,6 +92,11 @@ export default function SellPage() {
         toast('Receipt copied. Paste it into WhatsApp.')
       }
     } catch { /* the user closed the share sheet */ }
+  }
+
+  // No selling until the shift is opened and the till counted.
+  if (data && !data.shift.open && !receipt) {
+    return <OpenShift summary={data.shift} onOpened={reload} />
   }
 
   return (
@@ -124,7 +136,7 @@ export default function SellPage() {
 
       <Modal open={open} onClose={() => setOpen(false)} title="Complete sale"
         footer={<>
-          <Button variant="secondary" onClick={() => { setCart({}); setOpen(false) }}>Clear</Button>
+          <Button variant="secondary" onClick={() => { setCart({}); saleRef.reset(); setOpen(false) }}>Clear</Button>
           <Button className="flex-1" size="lg" busy={busy} onClick={complete} disabled={!lines.length || (method === 'cash' && cash < total)}>Complete Sale · {naira(total)}</Button>
         </>}>
         <ul className="divide-y divide-neutral-100">

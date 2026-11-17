@@ -5,5 +5,5 @@
 
 update public.profiles
    set role = 'super_admin', active = true, full_name = 'Developer'
- where id = (select id from auth.users where lower(email) = lower('anekwepatrick@gmail.com'))
+ where id = (select id from auth.users where lower(email) = lower('PUT-YOUR-EMAIL-HERE'))
 returning full_name, role, active;

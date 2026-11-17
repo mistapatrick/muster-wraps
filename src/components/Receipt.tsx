@@ -1,5 +1,6 @@
 'use client'
 
+import { POWERED_BY, SUPPORT_LINE } from '@/lib/brand'
 import { dateTime, naira, receiptNo } from '@/lib/format'
 import type { SaleReceipt, Settings } from '@/lib/types'
 
@@ -40,6 +41,10 @@ export default function Receipt({ sale, settings }: { sale: SaleReceipt; setting
       {sale.status === 'void' ? <div style={{ textAlign: 'center', fontWeight: 800, marginTop: '6px' }}>*** VOID ***</div> : null}
       <div style={line} />
       <div style={{ textAlign: 'center' }}>{settings.receipt_footer}</div>
+      <div style={{ textAlign: 'center', fontSize: '10px', marginTop: '6px', lineHeight: 1.3 }}>
+        <div>{POWERED_BY}</div>
+        <div>{SUPPORT_LINE}</div>
+      </div>
       <div style={{ height: '8mm' }} />
     </div>
   )
@@ -55,5 +60,8 @@ export function receiptText(sale: SaleReceipt, s: Pick<Settings, 'business_name'
     '',
     `TOTAL ${naira(sale.total)} (${METHOD[sale.payment_method]})`,
     s.receipt_footer,
+    '',
+    POWERED_BY,
+    SUPPORT_LINE,
   ].join('\n')
 }

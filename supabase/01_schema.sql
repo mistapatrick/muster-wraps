@@ -1,7 +1,9 @@
 -- =====================================================================
 -- Muster Wraps Business App: database schema, security rules, functions
 -- Run once in the Supabase SQL Editor on a new project (then 02_seed.sql)
+-- The whole file runs as one transaction: if any line fails, nothing is kept.
 -- =====================================================================
+begin;
 
 create schema if not exists private;
 
@@ -73,6 +75,41 @@ create table public.fixed_costs (
   name text not null unique check (char_length(name) between 1 and 80),
   annual_amount numeric(14,2) not null default 0 check (annual_amount >= 0)
 );
+
+-- ---------- Request log (idempotency) ---------------------------------
+-- The app sends a fresh reference (uuid) with every save that moves money or stock.
+-- If the same reference arrives again, for example when a reply was lost on a weak network
+-- and the user taps again, the first result is returned and nothing is recorded twice.
+create table public.request_log (
+  client_ref uuid primary key,
+  kind text not null,
+  user_id uuid,
+  result jsonb,
+  created_at timestamptz not null default now()
+);
+
+-- Returns null for a new reference (carry on), or the stored result of an earlier identical request.
+create function private.claim_request(p_ref uuid, p_kind text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare r public.request_log;
+begin
+  if p_ref is null then return null; end if;
+  insert into public.request_log (client_ref, kind, user_id) values (p_ref, p_kind, auth.uid())
+  on conflict (client_ref) do nothing;
+  if found then return null; end if;
+  -- A concurrent first attempt has committed by now (the insert above waited for it).
+  select * into r from public.request_log where client_ref = p_ref;
+  if r.user_id is distinct from auth.uid() or r.kind <> p_kind then
+    raise exception 'This request reference has already been used';
+  end if;
+  if r.result is null then raise exception 'This request is still being processed. Wait a moment, then check before trying again.'; end if;
+  return r.result;
+end $$;
+
+create function private.remember_request(p_ref uuid, p_result jsonb)
+returns void language sql security definer set search_path = public as $$
+  update public.request_log set result = p_result where client_ref = p_ref and p_ref is not null
+$$;
 
 -- ---------- Raw materials and costing --------------------------------
 create table public.materials (
@@ -310,12 +347,15 @@ language sql stable security definer set search_path = public as $$
 $$;
 
 create function public.receive_stock(p_material uuid, p_purchase_units numeric, p_amount numeric,
-  p_account public.money_account default 'cash', p_supplier text default '', p_opening boolean default false)
+  p_account public.money_account default 'cash', p_supplier text default '', p_opening boolean default false,
+  p_ref uuid default null)
 returns numeric language plpgsql security definer set search_path = public as $$
-declare m public.materials; v_qty numeric; v_base numeric;
+declare m public.materials; v_qty numeric; v_base numeric; v_prev jsonb;
 begin
   if not public.is_store() then raise exception 'Not allowed'; end if;
   if p_opening and not public.is_admin() then raise exception 'Only the admin can enter opening stock'; end if;
+  v_prev := private.claim_request(p_ref, 'receive_stock');
+  if v_prev is not null then return (v_prev->>'qty')::numeric; end if;
   if p_purchase_units is null or p_purchase_units <= 0 or p_purchase_units > 100000 then raise exception 'Enter a quantity above zero'; end if;
   if p_amount is null or p_amount < 0 or p_amount > 1000000000 then raise exception 'Enter a valid amount'; end if;
   select * into m from public.materials where id = p_material for update;
@@ -329,14 +369,17 @@ begin
      set avg_cost = (v_base * private.unit_cost_now(p_material) + p_amount) / (v_base + v_qty),
          stock_qty = stock_qty + v_qty
    where id = p_material;
+  perform private.remember_request(p_ref, jsonb_build_object('qty', v_qty));
   return v_qty;
 end $$;
 
-create function public.issue_stock(p_items jsonb, p_note text default '')
+create function public.issue_stock(p_items jsonb, p_note text default '', p_ref uuid default null)
 returns int language plpgsql security definer set search_path = public as $$
-declare it record; m public.materials; n int := 0;
+declare it record; m public.materials; n int := 0; v_prev jsonb;
 begin
   if not public.is_store() then raise exception 'Not allowed'; end if;
+  v_prev := private.claim_request(p_ref, 'issue_stock');
+  if v_prev is not null then return (v_prev->>'count')::int; end if;
   if jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 or jsonb_array_length(p_items) > 100 then
     raise exception 'Choose at least one item';
   end if;
@@ -352,6 +395,7 @@ begin
     update public.materials set stock_qty = stock_qty - it.quantity where id = m.id;
     n := n + 1;
   end loop;
+  perform private.remember_request(p_ref, jsonb_build_object('count', n));
   return n;
 end $$;
 
@@ -391,10 +435,20 @@ create table public.shifts (
   id uuid primary key default gen_random_uuid(),
   cashier_id uuid not null default auth.uid() references public.profiles(id),
   opened_at timestamptz not null default now(),
+  opening_float numeric(14,2) not null default 0 check (opening_float >= 0),
+  opening_note text not null default '' check (char_length(opening_note) <= 200),
+  handover_from uuid references public.shifts(id),
+  expected_float numeric(14,2),
+  handover_difference numeric(14,2),
   closed_at timestamptz,
+  closed_by uuid references public.profiles(id),
   expected_cash numeric(14,2),
   counted_cash numeric(14,2),
-  difference numeric(14,2)
+  difference numeric(14,2),
+  cash_left numeric(14,2) check (cash_left >= 0),
+  cash_removed numeric(14,2),
+  closing_note text not null default '' check (char_length(closing_note) <= 200),
+  handed_over boolean not null default false
 );
 create unique index one_open_shift on public.shifts (cashier_id) where closed_at is null;
 
@@ -427,12 +481,16 @@ create table public.sale_lines (
 create index on public.sale_lines (sale_id);
 create index on public.sale_lines (menu_item_id);
 
-create function public.create_sale(p_items jsonb, p_method public.pay_method, p_tendered numeric default 0)
+create function public.create_sale(p_items jsonb, p_method public.pay_method, p_tendered numeric default 0,
+  p_ref uuid default null)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare
-  v_shift uuid; v_sale public.sales; v_total numeric; v_n int; v_found int; c record;
+  v_shift uuid; v_sale public.sales; v_total numeric; v_n int; v_found int; c record; v_prev jsonb; v_result jsonb;
 begin
   if not public.is_till() then raise exception 'Not allowed'; end if;
+  -- A repeat of a sale that was already saved returns the original receipt.
+  v_prev := private.claim_request(p_ref, 'create_sale');
+  if v_prev is not null then return v_prev; end if;
   if jsonb_typeof(p_items) <> 'array' then raise exception 'The cart is empty'; end if;
   v_n := jsonb_array_length(p_items);
   if v_n = 0 or v_n > 100 then raise exception 'The cart is empty'; end if;
@@ -454,7 +512,7 @@ begin
 
   select id into v_shift from public.shifts where cashier_id = auth.uid() and closed_at is null;
   if v_shift is null then
-    insert into public.shifts (cashier_id) values (auth.uid()) returning id into v_shift;
+    raise exception 'Open your shift first: tap Shift, count the cash in the till, then tap Open Shift.';
   end if;
 
   insert into public.sales (shift_id, cashier_id, total, payment_method, amount_tendered, change_due)
@@ -478,7 +536,7 @@ begin
   end loop;
   drop table _cart;
 
-  return jsonb_build_object(
+  v_result := jsonb_build_object(
     'id', v_sale.id, 'receipt_no', v_sale.receipt_no, 'total', v_sale.total,
     'payment_method', v_sale.payment_method, 'amount_tendered', v_sale.amount_tendered,
     'change_due', v_sale.change_due, 'created_at', v_sale.created_at,
@@ -486,6 +544,8 @@ begin
     'lines', (select jsonb_agg(jsonb_build_object('name', name, 'quantity', quantity,
               'unit_price', unit_price, 'line_total', line_total) order by id)
               from public.sale_lines where sale_id = v_sale.id));
+  perform private.remember_request(p_ref, v_result);
+  return v_result;
 end $$;
 
 create function public.request_void(p_sale uuid, p_reason text)
@@ -495,6 +555,9 @@ begin
   if char_length(trim(coalesce(p_reason, ''))) < 3 then raise exception 'Give a reason for the void'; end if;
   update public.sales set status = 'void_requested', void_reason = left(trim(p_reason), 200)
    where id = p_sale and status = 'completed' and (cashier_id = auth.uid() or public.is_admin());
+  if found then return; end if;
+  -- Already requested: a repeat is not an error.
+  perform 1 from public.sales where id = p_sale and status = 'void_requested' and (cashier_id = auth.uid() or public.is_admin());
   if not found then raise exception 'Sale not found or already voided'; end if;
 end $$;
 
@@ -505,11 +568,17 @@ begin
   if not public.is_admin() then raise exception 'Not allowed'; end if;
   if not p_approve then
     update public.sales set status = 'completed' where id = p_sale and status = 'void_requested';
-    if not found then raise exception 'No void request on this sale'; end if;
-    return;
+    if found then return; end if;
+    perform 1 from public.sales where id = p_sale and status = 'completed';
+    if found then return; end if; -- already rejected
+    raise exception 'No void request on this sale';
   end if;
   update public.sales set status = 'void' where id = p_sale and status in ('void_requested','completed');
-  if not found then raise exception 'Sale not found or already voided'; end if;
+  if not found then
+    perform 1 from public.sales where id = p_sale and status = 'void';
+    if found then return; end if; -- already voided: stock was returned the first time
+    raise exception 'Sale not found';
+  end if;
   for mv in select material_id, quantity, total_cost from public.stock_movements where sale_id = p_sale and type = 'sale' loop
     insert into public.stock_movements (material_id, type, quantity, total_cost, sale_id, note)
     values (mv.material_id, 'void_return', -mv.quantity, -mv.total_cost, p_sale, 'Sale voided');
@@ -517,14 +586,59 @@ begin
   end loop;
 end $$;
 
+-- Shifts: a cashier opens a shift by counting the cash already in the till (the float).
+-- The count is checked against what the previous cashier said they left: that is the handover.
+create function public.open_shift(p_float numeric, p_note text default '', p_ref uuid default null)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare v_prev public.shifts; v_id uuid; v_diff numeric; v_from text; v_done jsonb; v_result jsonb;
+begin
+  if not public.is_till() then raise exception 'Not allowed'; end if;
+  v_done := private.claim_request(p_ref, 'open_shift');
+  if v_done is not null then return v_done; end if;
+  if p_float is null or p_float < 0 or p_float > 100000000 then
+    raise exception 'Enter the cash you counted in the till (enter 0 if it is empty)';
+  end if;
+  if exists (select 1 from public.shifts where cashier_id = auth.uid() and closed_at is null) then
+    raise exception 'Your shift is already open';
+  end if;
+  select * into v_prev from public.shifts
+   where closed_at is not null and not handed_over and cash_left is not null
+   order by closed_at desc limit 1 for update;
+  if found then
+    v_diff := p_float - v_prev.cash_left;
+    select full_name into v_from from public.profiles where id = v_prev.cashier_id;
+  end if;
+  -- Every earlier unclaimed close is superseded by this handover.
+  update public.shifts set handed_over = true where closed_at is not null and not handed_over;
+  insert into public.shifts (cashier_id, opening_float, opening_note, handover_from, expected_float, handover_difference)
+  values (auth.uid(), round(p_float, 2), left(trim(coalesce(p_note, '')), 200), v_prev.id, v_prev.cash_left, v_diff)
+  returning id into v_id;
+  v_result := jsonb_build_object('id', v_id, 'opening_float', round(p_float, 2), 'expected_float', v_prev.cash_left,
+    'handover_difference', v_diff, 'handover_from', v_from);
+  perform private.remember_request(p_ref, v_result);
+  return v_result;
+end $$;
+
 create function public.shift_summary()
 returns jsonb language plpgsql stable security definer set search_path = public as $$
-declare s public.shifts;
+declare s public.shifts; v_from text;
 begin
   if not public.is_till() then raise exception 'Not allowed'; end if;
   select * into s from public.shifts where cashier_id = auth.uid() and closed_at is null;
-  if not found then return jsonb_build_object('open', false); end if;
+  if not found then
+    return jsonb_build_object('open', false,
+      'last_close', (select jsonb_build_object('cashier', p.full_name, 'closed_at', x.closed_at, 'cash_left', x.cash_left)
+                       from public.shifts x join public.profiles p on p.id = x.cashier_id
+                      where x.closed_at is not null and not x.handed_over and x.cash_left is not null
+                      order by x.closed_at desc limit 1),
+      'others_open', (select coalesce(jsonb_agg(jsonb_build_object('cashier', p.full_name, 'opened_at', x.opened_at) order by x.opened_at), '[]'::jsonb)
+                        from public.shifts x join public.profiles p on p.id = x.cashier_id
+                       where x.closed_at is null));
+  end if;
+  select p.full_name into v_from from public.shifts x join public.profiles p on p.id = x.cashier_id where x.id = s.handover_from;
   return (select jsonb_build_object('open', true, 'opened_at', s.opened_at,
+      'opening_float', s.opening_float, 'expected_float', s.expected_float,
+      'handover_difference', s.handover_difference, 'handover_from', v_from,
       'sales_count', count(*) filter (where status <> 'void'),
       'total', coalesce(sum(total) filter (where status <> 'void'), 0),
       'cash', coalesce(sum(total) filter (where status <> 'void' and payment_method = 'cash'), 0),
@@ -533,23 +647,60 @@ begin
     from public.sales where shift_id = s.id);
 end $$;
 
-create function public.close_shift(p_counted numeric)
+-- Shared closing logic. Expected cash = opening float + cash sales.
+create function private.do_close_shift(p_shift uuid, p_counted numeric, p_left numeric, p_note text)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare s public.shifts; v_expected numeric;
 begin
-  if not public.is_till() then raise exception 'Not allowed'; end if;
   if p_counted is null or p_counted < 0 or p_counted > 1000000000 then raise exception 'Enter the cash you counted'; end if;
-  select * into s from public.shifts where cashier_id = auth.uid() and closed_at is null for update;
-  if not found then raise exception 'No open shift'; end if;
-  select coalesce(sum(total), 0) into v_expected from public.sales
+  p_left := coalesce(p_left, 0);
+  if p_left < 0 or p_left > p_counted then
+    raise exception 'Cash left in the till must be between 0 and the cash counted';
+  end if;
+  select * into s from public.shifts where id = p_shift and closed_at is null for update;
+  if not found then raise exception 'This shift is not open'; end if;
+  select s.opening_float + coalesce(sum(total), 0) into v_expected from public.sales
    where shift_id = s.id and status <> 'void' and payment_method = 'cash';
-  update public.shifts set closed_at = now(), expected_cash = v_expected, counted_cash = p_counted,
-         difference = p_counted - v_expected where id = s.id;
-  return jsonb_build_object('expected_cash', v_expected, 'counted_cash', p_counted, 'difference', p_counted - v_expected);
+  update public.shifts set closed_at = now(), closed_by = auth.uid(), expected_cash = v_expected,
+         counted_cash = p_counted, difference = p_counted - v_expected,
+         cash_left = round(p_left, 2), cash_removed = round(p_counted - p_left, 2),
+         closing_note = left(trim(coalesce(p_note, '')), 200)
+   where id = s.id;
+  return jsonb_build_object('opening_float', s.opening_float, 'expected_cash', v_expected, 'counted_cash', p_counted,
+    'difference', p_counted - v_expected, 'cash_left', round(p_left, 2), 'cash_removed', round(p_counted - p_left, 2));
+end $$;
+
+create function public.close_shift(p_counted numeric, p_left numeric default 0, p_note text default '', p_ref uuid default null)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare v_id uuid; v_done jsonb; v_result jsonb;
+begin
+  if not public.is_till() then raise exception 'Not allowed'; end if;
+  v_done := private.claim_request(p_ref, 'close_shift');
+  if v_done is not null then return v_done; end if;
+  select id into v_id from public.shifts where cashier_id = auth.uid() and closed_at is null;
+  if v_id is null then raise exception 'No open shift'; end if;
+  v_result := private.do_close_shift(v_id, p_counted, p_left, p_note);
+  perform private.remember_request(p_ref, v_result);
+  return v_result;
+end $$;
+
+-- For a shift someone forgot to close. The admin counts the till and closes it on their behalf.
+create function public.admin_close_shift(p_shift uuid, p_counted numeric, p_left numeric default 0, p_note text default '',
+  p_ref uuid default null)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare v_done jsonb; v_result jsonb;
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  v_done := private.claim_request(p_ref, 'admin_close_shift');
+  if v_done is not null then return v_done; end if;
+  v_result := private.do_close_shift(p_shift, p_counted, p_left, coalesce(nullif(trim(p_note), ''), 'Closed by admin'));
+  perform private.remember_request(p_ref, v_result);
+  return v_result;
 end $$;
 
 -- ---------- Money: expenses, capital, payroll -------------------------
 create table public.expenses (
+  client_ref uuid unique,
   id uuid primary key default gen_random_uuid(),
   expense_date date not null default ((now() at time zone 'Africa/Lagos')::date),
   category text not null check (char_length(category) between 1 and 60),
@@ -565,6 +716,7 @@ create table public.expenses (
 create index on public.expenses (expense_date);
 
 create table public.capital_entries (
+  client_ref uuid unique,
   id uuid primary key default gen_random_uuid(),
   entry_date date not null default ((now() at time zone 'Africa/Lagos')::date),
   type public.capital_type not null,
@@ -598,6 +750,7 @@ create table public.pay_runs (
 );
 
 create table public.salary_advances (
+  client_ref uuid unique,
   id uuid primary key default gen_random_uuid(),
   staff_id uuid not null references public.staff(id) on delete restrict,
   advance_date date not null default ((now() at time zone 'Africa/Lagos')::date),
@@ -645,7 +798,11 @@ declare v_date date := coalesce(p_pay_date, private.today());
 begin
   if not public.is_admin() then raise exception 'Not allowed'; end if;
   perform 1 from public.pay_runs where id = p_run and status = 'draft' for update;
-  if not found then raise exception 'Pay run not found or already approved'; end if;
+  if not found then
+    perform 1 from public.pay_runs where id = p_run and status = 'approved';
+    if found then return; end if; -- already approved: nothing to do
+    raise exception 'Pay run not found';
+  end if;
   -- Recover every outstanding advance dated on or before the pay date
   update public.salary_advances a set recovered_run = p_run
    where a.recovered_run is null and a.advance_date <= v_date
@@ -966,6 +1123,13 @@ begin
       'shift_differences', (select coalesce(jsonb_agg(jsonb_build_object('cashier', p.full_name, 'closed_at', s.closed_at, 'difference', s.difference) order by s.closed_at desc), '[]'::jsonb)
                       from public.shifts s join public.profiles p on p.id = s.cashier_id
                      where s.closed_at > now() - interval '7 days' and s.difference <> 0),
+      'handover_differences', (select coalesce(jsonb_agg(jsonb_build_object('cashier', p.full_name, 'from', f.full_name, 'opened_at', s.opened_at, 'difference', s.handover_difference) order by s.opened_at desc), '[]'::jsonb)
+                      from public.shifts s join public.profiles p on p.id = s.cashier_id
+                      left join public.shifts h on h.id = s.handover_from left join public.profiles f on f.id = h.cashier_id
+                     where s.opened_at > now() - interval '7 days' and s.handover_difference <> 0),
+      'open_too_long', (select coalesce(jsonb_agg(jsonb_build_object('cashier', p.full_name, 'opened_at', s.opened_at) order by s.opened_at), '[]'::jsonb)
+                      from public.shifts s join public.profiles p on p.id = s.cashier_id
+                     where s.closed_at is null and s.opened_at < now() - interval '16 hours'),
       'price_changes', (select coalesce(jsonb_agg(jsonb_build_object('name', m.name, 'old_price', h.old_price, 'new_price', h.new_price, 'changed_at', h.changed_at, 'by', p.full_name) order by h.changed_at desc), '[]'::jsonb)
                       from public.menu_price_history h join public.menu_items m on m.id = h.menu_item_id
                       left join public.profiles p on p.id = h.changed_by
@@ -1051,7 +1215,9 @@ grant insert (name, kind, purchase_unit, purchase_price, units_per_purchase, bas
 grant update (name, kind, purchase_unit, purchase_price, units_per_purchase, base_unit, reorder_level, price_estimated, active) on public.materials to authenticated;
 -- Unit cost on a sale line stays hidden from the till
 grant select (id, sale_id, menu_item_id, name, quantity, unit_price, line_total) on public.sale_lines to authenticated;
-grant insert (staff_id, advance_date, amount, account), delete on public.salary_advances to authenticated;
+grant insert (staff_id, advance_date, amount, account, client_ref), delete on public.salary_advances to authenticated;
 grant delete on public.pay_runs to authenticated;
 grant update (days_worked, gross, bonus, deductions) on public.pay_run_lines to authenticated;
 grant execute on all functions in schema public to authenticated;
+
+commit;

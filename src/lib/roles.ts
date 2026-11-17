@@ -35,7 +35,7 @@ export const NAV: Record<Role, NavItem[]> = {
   cashier: [
     { href: '/sell', label: 'Sell', icon: 'cart' },
     { href: '/sales', label: "Today's Sales", icon: 'list' },
-    { href: '/shift', label: 'Close Shift', icon: 'lock' },
+    { href: '/shift', label: 'Shift', icon: 'lock' },
   ],
   storekeeper: [
     { href: '/stock/levels', label: 'Stock', icon: 'box' },
@@ -67,7 +67,7 @@ export const NAV: Record<Role, NavItem[]> = {
 export const MORE_LINKS: { href: string; label: string; hint: string }[] = [
   { href: '/sell', label: 'Sell', hint: 'Record a sale and print a receipt' },
   { href: '/sales', label: "Today's Sales", hint: 'Receipts, reprints and void requests' },
-  { href: '/shift', label: 'Close Shift', hint: 'Count the cash and close the till' },
+  { href: '/shift', label: 'Shift', hint: 'Open or close the till and hand over cash' },
   { href: '/stock/levels', label: 'Stock', hint: 'Levels, goods received, issues, counts' },
   { href: '/entry', label: 'Data Entry', hint: 'Menu, prices, recipes, expenses' },
   { href: '/analytics', label: 'Analytics', hint: 'Sales trend and menu performance' },

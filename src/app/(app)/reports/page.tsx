@@ -2,6 +2,7 @@
 
 import { useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
+import { POWERED_BY, SUPPORT_LINE } from '@/lib/brand'
 import { addDays, dateOnly, monthStart, naira, today } from '@/lib/format'
 import { Button, Card, Field, Input, Loaded, PageTitle, PrintArea, q, Row, Segmented, useLoad } from '@/components/ui'
 
@@ -112,6 +113,7 @@ export default function ReportsPage() {
           <p style={{ fontSize: '12px', marginBottom: '12px' }}>{period}</p>
           {body}
           <p style={{ fontSize: '10px', marginTop: '16px' }}>Printed {dateOnly(t)} from the Muster Wraps business app. Unaudited management figures.</p>
+          <p style={{ fontSize: '10px' }}>{POWERED_BY}. {SUPPORT_LINE}.</p>
         </div>
       </PrintArea>
     </>

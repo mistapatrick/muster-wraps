@@ -2,6 +2,8 @@
 
 import { useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
+import { POWERED_BY, SUPPORT_LINE } from '@/lib/brand'
+import { useRequestRef } from '@/lib/ref'
 import { dateOnly, errorText, monthLabel, monthStart, naira, today } from '@/lib/format'
 import { amountSchema, firstError, qtySchema, staffSchema } from '@/lib/schemas'
 import type { Account, PayRun, PayRunLine, Staff } from '@/lib/types'
@@ -24,6 +26,7 @@ export default function PayrollPage() {
     return { staff, runs, advances, biz }
   })
   const [busy, setBusy] = useState(false)
+  const advReq = useRequestRef()
 
   /* ----- staff ----- */
   const [sf, setSf] = useState<StaffForm | null>(null)
@@ -46,7 +49,9 @@ export default function PayrollPage() {
     if (!adv.staff_id || r.error) return toast(r.error ?? 'Choose a staff member', 'error')
     setBusy(true)
     try {
-      await q(supabase().from('salary_advances').insert({ staff_id: adv.staff_id, amount: r.data, account: adv.account, advance_date: today() }))
+      const row = { staff_id: adv.staff_id, amount: r.data, account: adv.account, advance_date: today() }
+      await q(supabase().from('salary_advances').upsert({ ...row, client_ref: advReq.refFor(row) }, { onConflict: 'client_ref', ignoreDuplicates: true }))
+      advReq.reset()
       toast('Advance recorded. It will be recovered in the next pay run.'); setAdv(null); reload()
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
   }
@@ -188,6 +193,7 @@ export default function PayrollPage() {
             ))}
             <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', fontWeight: 800, fontSize: '16px' }}><span>Net pay</span><span>{naira(slip.net, true)}</span></div>
             <p style={{ marginTop: '30px' }}>Received by: ______________________ Date: ____________</p>
+            <p style={{ marginTop: '24px', fontSize: '10px' }}>{POWERED_BY}. {SUPPORT_LINE}.</p>
           </div>
         </PrintArea>
       ) : null}
