@@ -362,6 +362,35 @@ select pg_temp.ok((select profit from item_performance(current_date - 60, curren
   (select sum(line_total - quantity * unit_cost) from sale_lines where name = 'Beef'), 'profit uses the offer price');
 reset role;
 
+\echo '== DELETING MENU ITEMS, RECIPES AND RAW MATERIALS =='
+set role authenticated;
+select pg_temp.as_user(3);
+select pg_temp.fails($$select delete_item('menu', (select id from menu_items where name='Buns'))$$, 'cashier cannot delete');
+select pg_temp.as_user(6);
+select pg_temp.fails($$select delete_item('menu', (select id from menu_items where name='Buns'))$$, 'kitchen cannot delete');
+select pg_temp.as_user(5);
+select pg_temp.ok(delete_item('menu', (select id from menu_items where name='Jollof Rice'))->>'result' = 'hidden', 'sold menu item is hidden, not deleted');
+select pg_temp.ok((select not active from menu_items where name='Jollof Rice'), 'Jollof now off the menu, sales kept');
+update menu_items set active = true where name = 'Jollof Rice';
+select pg_temp.ok(delete_item('menu', (select id from menu_items where name='Moi Moi'))->>'result' = 'deleted', 'never-sold menu item deleted');
+select pg_temp.ok(not exists (select 1 from menu_items where name='Moi Moi'), 'Moi Moi gone');
+select pg_temp.fails($$select delete_item('recipe', pg_temp.rid('Egusi Soup'))$$, 'recipe used by menu items refused', '%used by the menu item(s): Egusi + %');
+select pg_temp.fails($$select delete_item('recipe', pg_temp.rid('Meat Stock'))$$, 'sub-recipe in use refused', '%used inside the recipe(s)%');
+select pg_temp.ok(delete_item('recipe', pg_temp.rid('Moi Moi'))->>'result' = 'deleted', 'recipe no longer on the menu and never cooked: deleted');
+select pg_temp.fails($$select delete_item('material', (select id from stock_levels where name='Rice'))$$, 'material in recipes refused', '%used in the recipe(s)%');
+insert into materials (name, base_unit, purchase_unit, units_per_purchase, purchase_price, kind) values ('Test Spice', 'g', 'Pack', 100, 500, 'ingredient');
+select pg_temp.ok(delete_item('material', (select id from stock_levels where name='Test Spice'))->>'result' = 'deleted', 'unused material deleted');
+select delete_item('menu', (select id from menu_items where name='Bottle Coke')) ->> 'message' as coke;
+update menu_items set active = true where name = 'Bottle Coke';
+reset role;
+delete from public.menu_item_components where material_id = (select id from public.materials where name = 'Bottle Coke');
+update public.materials set stock_qty = 0 where name = 'Bottle Coke';
+set role authenticated;
+select pg_temp.as_user(5);
+select pg_temp.ok(delete_item('material', (select id from stock_levels where name='Bottle Coke'))->>'result' = 'hidden', 'material with stock history hidden');
+select pg_temp.ok(delete_item('material', (select id from stock_levels where name='Bottle Coke'))->>'result' = 'hidden', 'repeat delete is harmless');
+reset role;
+
 \echo '== DELETE TEST DATA =='
 set role authenticated;
 select pg_temp.as_user(1);
@@ -372,7 +401,7 @@ select private.delete_test_data('DELETE ALL TEST DATA');
 select pg_temp.ok((select count(*) from sales) + (select count(*) from shifts) + (select count(*) from stock_movements) + (select count(*) from prepared_movements)
   + (select count(*) from debtors) + (select count(*) from expenses) + (select count(*) from pay_runs) + (select count(*) from capital_entries)
   + (select count(*) from audit_log) + (select count(*) from issue_batches) = 0, 'activity cleared');
-select pg_temp.ok((select count(*) from menu_items) = 25 and (select count(*) from recipes) = 21 and (select count(*) from materials) = 53
+select pg_temp.ok((select count(*) from menu_items) = 24 and (select count(*) from recipes) = 20 and (select count(*) from materials) = 53
   and (select count(*) from staff) = 2 and (select count(*) from profiles) = 6, 'setup kept: menu, recipes, materials, staff, logins');
 select pg_temp.ok((select sum(stock_qty) from materials) = 0 and (select sum(ready_qty) from recipes) = 0, 'stock and kitchen balances back to zero');
 select pg_temp.ok((select price from menu_items where name = 'Jollof Rice') = 1200, 'prices kept');

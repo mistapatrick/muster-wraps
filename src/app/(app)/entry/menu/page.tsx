@@ -6,6 +6,7 @@ import { errorText, lineTotal, naira, offerText, pct } from '@/lib/format'
 import { firstError, menuItemSchema, qtySchema } from '@/lib/schemas'
 import type { MenuCost } from '@/lib/types'
 import { Badge, Button, Card, Field, Input, Loaded, Modal, NumberInput, PageTitle, q, Select, Toggle, useLoad, useToast } from '@/components/ui'
+import DeleteButton from '@/components/DeleteButton'
 
 const CATS = ['Meals', 'Soup & Swallow', 'Proteins', 'Pastries', 'Drinks'] as const
 type Form = { id?: string; name: string; category: (typeof CATS)[number]; price: string; counts_as_meal: boolean; active: boolean; deal_qty: string; deal_price: string }
@@ -17,8 +18,8 @@ export default function MenuPage() {
   const { data, loading, error, reload } = useLoad(async () => {
     const [items, recipes, materials, settings, deals] = await Promise.all([
       q<MenuCost[]>(supabase().rpc('menu_costs')),
-      q<Opt[]>(supabase().from('recipes').select('id, name').order('name')),
-      q<Opt[]>(supabase().from('materials').select('id, name').eq('kind', 'resale').order('name')),
+      q<Opt[]>(supabase().from('recipes').select('id, name').eq('active', true).order('name')),
+      q<Opt[]>(supabase().from('materials').select('id, name').eq('kind', 'resale').eq('active', true).order('name')),
       q<{ target_markup_pct: number }>(supabase().from('settings').select('target_markup_pct').eq('id', 1).single()),
       q<{ id: string; deal_qty: number | null; deal_price: number | null }[]>(supabase().from('menu_items').select('id, deal_qty, deal_price')),
     ])
@@ -102,7 +103,7 @@ export default function MenuPage() {
       </Loaded>
 
       <Modal open={!!form} onClose={() => setForm(null)} title={form?.id ? 'Edit menu item' : 'New menu item'}
-        footer={<Button className="flex-1" size="lg" busy={busy} onClick={save}>{form?.id ? 'Save' : 'Create'}</Button>}>
+        footer={<>{form?.id ? <DeleteButton kind="menu" id={form.id} name={form.name} onDone={() => { setForm(null); reload() }} /> : null}<Button className="flex-1" size="lg" busy={busy} onClick={save}>{form?.id ? 'Save' : 'Create'}</Button></>}>
         {form ? (
           <>
             <Field label="Name"><Input value={form.name} onChange={(e) => set({ name: e.target.value })} maxLength={80} /></Field>

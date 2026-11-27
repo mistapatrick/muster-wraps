@@ -262,8 +262,9 @@ A **new** Supabase project set up from the latest `01_schema.sql` already includ
 | 16 Nov 2026 | `04_update_shift_opening.sql` | Cashiers open a shift by counting the float; handover check between cashiers; admin can close a forgotten shift; "Powered by Business Labs" support line |
 | 17 Nov 2026 | `05_update_safe_retries.sql` | Safe retries: a sale, delivery, issue, shift, expense, advance or capital entry is never recorded twice when a reply is lost and the user taps again |
 | 27 Nov 2026 | `06_update_kitchen_credit.sql` | Kitchen role; food prepared and counted down at the till; the till can be limited to what the kitchen prepared and drinks in stock; kitchen confirms store issues; multi-buy offers (2 for ₦500); credit sales to approved debtors with limits; debtors book with repayments, days running and days to clear; Kitchen and Stock Report; command to delete test data |
+| 27 Nov 2026 | `07_update_delete_items.sql` | Delete button on menu items, recipes and raw materials (admin, super admin, data entry). Anything with past sales, stock or kitchen records is hidden instead, so reports stay correct |
 
-Run the update scripts **in order** (04, then 05, then 06). If you ever run 04 again, run 05 and 06 again straight after it.
+Run the update scripts **in order** (04, 05, 06, then 07). If you ever run 04 again, run 05, 06 and 07 again straight after it.
 
 **After installing 06:** the till limit starts **off**, so selling carries on as before. Once the kitchen has entered
 the day's food on the **Food Ready** screen, the admin switches it on in **Data Entry > Business Info > Kitchen and
@@ -298,6 +299,8 @@ and opening balances (More > Opening Balances and Capital) before the first real
 | After an update, opening a shift fails with "function ... does not exist" | The database script for the update was not run | Run the `04_` script in the Supabase SQL Editor (F3, step 1) |
 | After an update, selling or saving fails with "function ... does not exist" or "could not find the function" | An update script was not run | Run `05_update_safe_retries.sql` then `06_update_kitchen_credit.sql` in the Supabase SQL Editor |
 | Cashier sees "Not enough ... ready" or an item shows **Finished** | The kitchen has not recorded that food, or it is sold out | Kitchen: Food Ready > **+ Cooked**. If the kitchen does not count an item (for example eba made on request), tick **Made to order** on its recipe |
+| Tapping Delete says the item "is used by" something | A recipe or material is still part of a menu item or another recipe | Remove it from those first, as the message says, then delete again |
+| After an update, Delete fails with "could not find the function" | Update 4 was not run | Run `07_update_delete_items.sql` in the Supabase SQL Editor |
 | Credit sale refused: "can only take ... more on credit" | The customer has reached their limit | Take payment another way, or the admin raises the limit under Debtors > Edit |
 | GitHub shows only one folder named `muster-wraps-app` | The folder was dragged instead of its contents | In Vercel, during C2, click **Edit** next to **Root Directory** and choose `muster-wraps-app`. Or delete the repository and redo Part B |
 | Vercel says "No Next.js version detected" or the build fails | Same cause as the row above | Same fix |
@@ -327,7 +330,8 @@ All but the Cashier are signed out after 15 minutes idle.
 | First Super Admin (step D2) | `supabase/03_first_admin.sql` |
 | Update 1: shift opening and handover, for databases set up before 16 Nov 2026 | `supabase/04_update_shift_opening.sql` (frozen as shipped) |
 | Update 2: safe retries, for databases set up before 17 Nov 2026 | `supabase/05_update_safe_retries.sql` (generated from `01_schema.sql`) |
-| Update 3: kitchen, availability, offers, credit and debtors, for databases set up before 27 Nov 2026 | `supabase/06_update_kitchen_credit.sql` (generated from `01_schema.sql`) |
+| Update 3: kitchen, availability, offers, credit and debtors, for databases set up before 27 Nov 2026 | `supabase/06_update_kitchen_credit.sql` (frozen as shipped) |
+| Update 4: deleting menu items, recipes and raw materials | `supabase/07_update_delete_items.sql` (built from `01_schema.sql`) |
 | Delete test data, keep setup | `supabase/90_delete_test_data.sql` calls `private.delete_test_data()`, which the app cannot reach |
 | Safe-retry references in the app | `src/lib/ref.ts` |
 | Support line text and number | `src/lib/brand.ts` |
@@ -377,7 +381,7 @@ pg_dump "CONNECTION-STRING" --schema=public --no-owner -Fc -f muster-backup-$(da
 | Update 3 (27 Nov 2026) | Kitchen role sees no prices or costs; ready portions and debtor balances cannot be typed in, only changed by guarded functions; credit limit checked inside the sale with the debtor row locked; recording food, write-offs, repayments and new debtors use the same safe-retry references; the kitchen cannot confirm an issue it made itself; the delete-test-data function is in the private schema, unreachable from the app, and needs an exact phrase | Tested |
 | Remaining, low | Text fields refuse `<` and `>` in the browser only. This is extra; the real protection is React's escaping. Any future export (CSV, email) must escape text too | Accepted |
 
-**Tested:** the database on PostgreSQL 16 as each of the six roles (85 checks), on a fresh install and on an old install upgraded with 04, 05 and 06 (06 run twice); a clean install and production build
+**Tested:** the database on PostgreSQL 16 as each of the six roles (98 checks), on a fresh install and on an old install upgraded with 04, 05, 06 and 07 (06 and 07 run twice); a clean install and production build
 from the zip; every screen opened in Chrome at phone and desktop size against recorded data.
 **Not yet tested:** the app against a live Supabase project, and the click-by-click steps on the Supabase,
 GitHub and Vercel websites. Part E is that test.

@@ -174,6 +174,7 @@ create table public.recipes (
   quantities_estimated boolean not null default false,
   keeps_days int not null default 2 check (keeps_days between 1 and 30),   -- days cooked food stays good to sell
   made_to_order boolean not null default false,                            -- not counted by the kitchen
+  active boolean not null default true,                                      -- false = deleted but kept for its history
   ready_qty numeric(14,3) not null default 0,                               -- portions ready; changed only by the kitchen and sales functions
   created_at timestamptz not null default now()
 );
@@ -605,7 +606,7 @@ language sql stable security definer set search_path = public as $$
       select sum(quantity) as fresh from public.prepared_movements pm
        where pm.recipe_id = r.id and pm.type = 'produce'
          and pm.created_at >= ((private.today() - r.keeps_days + 1)::timestamp at time zone 'Africa/Lagos')) f on true
-   where not r.made_to_order
+   where not r.made_to_order and r.active
      and (r.ready_qty <> 0 or t.produced is not null or t.sold is not null
           or exists (select 1 from public.menu_item_components c join public.menu_items m on m.id = c.menu_item_id and m.active
                       where c.recipe_id = r.id))
@@ -1606,6 +1607,85 @@ begin
       'stock_adjustments', (select coalesce(jsonb_agg(jsonb_build_object('name', m.name, 'quantity', s.quantity, 'base_unit', m.base_unit, 'cost', s.total_cost, 'at', s.created_at, 'note', s.note) order by s.created_at desc), '[]'::jsonb)
                       from public.stock_movements s join public.materials m on m.id = s.material_id
                      where s.type = 'adjust' and s.created_at > now() - interval '7 days')));
+end $$;
+
+-- ---------- Deleting menu items, recipes and raw materials --------------
+-- The admin, super admin and data entry can delete. Anything with history (sales, stock or kitchen records)
+-- is hidden instead, so past receipts and reports stay correct. Something still in use is refused with its users named.
+create function public.delete_item(p_kind text, p_id uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare v_name text; v_users text;
+begin
+  if not public.is_office() then raise exception 'Not allowed'; end if;
+  if p_kind = 'menu' then
+    select name into v_name from public.menu_items where id = p_id for update;
+    if not found then return jsonb_build_object('result', 'gone'); end if;
+    if exists (select 1 from public.sale_lines where menu_item_id = p_id) then
+      update public.menu_items set active = false where id = p_id;
+      return jsonb_build_object('result', 'hidden', 'message',
+        v_name || ' has past sales, so it was taken off the menu instead. Its sales stay in the reports.');
+    end if;
+    delete from public.menu_items where id = p_id;
+    return jsonb_build_object('result', 'deleted', 'message', v_name || ' deleted');
+
+  elsif p_kind = 'recipe' then
+    select name into v_name from public.recipes where id = p_id for update;
+    if not found then return jsonb_build_object('result', 'gone'); end if;
+    select string_agg(distinct m.name, ', ') into v_users
+      from public.menu_item_components c join public.menu_items m on m.id = c.menu_item_id where c.recipe_id = p_id;
+    if v_users is not null then
+      raise exception '% is used by the menu item(s): %. Remove it from those items first (Menu and Prices > item > Made from).', v_name, v_users;
+    end if;
+    select string_agg(distinct r.name, ', ') into v_users
+      from public.recipe_lines l join public.recipes r on r.id = l.recipe_id where l.sub_recipe_id = p_id and r.active;
+    if v_users is not null then
+      raise exception '% is used inside the recipe(s): %. Remove that line from those recipes first.', v_name, v_users;
+    end if;
+    if exists (select 1 from public.prepared_movements where recipe_id = p_id) then
+      if (select ready_qty from public.recipes where id = p_id) <> 0 then
+        raise exception 'The kitchen still has % recorded. Ask the kitchen to write it off or count it to zero first.', v_name;
+      end if;
+      update public.recipes set active = false where id = p_id;
+      return jsonb_build_object('result', 'hidden', 'message',
+        v_name || ' has kitchen records, so it was hidden instead. Its records stay in the reports.');
+    end if;
+    delete from public.recipes where id = p_id;
+    return jsonb_build_object('result', 'deleted', 'message', v_name || ' deleted');
+
+  elsif p_kind = 'material' then
+    select name into v_name from public.materials where id = p_id for update;
+    if not found then return jsonb_build_object('result', 'gone'); end if;
+    select string_agg(distinct r.name, ', ') into v_users
+      from public.recipe_lines l join public.recipes r on r.id = l.recipe_id where l.material_id = p_id and r.active;
+    if v_users is not null then
+      raise exception '% is used in the recipe(s): %. Remove that line from those recipes first.', v_name, v_users;
+    end if;
+    select string_agg(distinct m.name, ', ') into v_users
+      from public.menu_item_components c join public.menu_items m on m.id = c.menu_item_id where c.material_id = p_id;
+    if v_users is not null then
+      raise exception '% is sold as part of: %. Remove it from those menu items first.', v_name, v_users;
+    end if;
+    if exists (select 1 from public.stock_movements where material_id = p_id)
+       or exists (select 1 from public.recipe_lines where material_id = p_id) then
+      if (select stock_qty from public.materials where id = p_id) <> 0 then
+        raise exception 'The store still has % in stock. Count it to zero first (Stock > Count).', v_name;
+      end if;
+      update public.materials set active = false where id = p_id;
+      return jsonb_build_object('result', 'hidden', 'message',
+        v_name || ' has stock records, so it was hidden instead. Its records stay in the reports.');
+    end if;
+    delete from public.materials where id = p_id;
+    return jsonb_build_object('result', 'deleted', 'message', v_name || ' deleted');
+  end if;
+  raise exception 'Unknown item type';
+end $$;
+
+-- Bring back a hidden recipe
+create function public.restore_recipe(p_id uuid) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_office() then raise exception 'Not allowed'; end if;
+  update public.recipes set active = true where id = p_id;
 end $$;
 
 -- ---------- Kitchen and stock report ----------------------------------

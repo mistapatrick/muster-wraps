@@ -6,6 +6,7 @@ import { errorText, naira, num } from '@/lib/format'
 import { amountSchema, firstError, qtySchema, recipeSchema } from '@/lib/schemas'
 import type { RecipeCost, RecipeLineCost } from '@/lib/types'
 import { Badge, Button, Card, Field, Input, Loaded, Modal, NumberInput, PageTitle, q, SearchBox, Select, Toggle, useLoad, useToast } from '@/components/ui'
+import DeleteButton from '@/components/DeleteButton'
 
 type Form = { id?: string; name: string; yield_qty: string; yield_unit: string; quantities_estimated: boolean; keeps_days: string; made_to_order: boolean }
 interface Opt { id: string; name: string; base_unit?: string; yield_unit?: string }
@@ -18,11 +19,11 @@ export default function RecipesPage() {
       q<RecipeCost[]>(supabase().rpc('recipe_costs')),
       q<Opt[]>(supabase().from('materials').select('id, name, base_unit').eq('active', true).order('name')),
       q<Opt[]>(supabase().from('gas_settings').select('id, name').order('burn_rate_kg_per_min')),
-      q<{ id: string; keeps_days: number; made_to_order: boolean }[]>(supabase().from('recipes').select('id, keeps_days, made_to_order')),
+      q<{ id: string; keeps_days: number; made_to_order: boolean; active: boolean }[]>(supabase().from('recipes').select('id, keeps_days, made_to_order, active')),
     ])
     const k = Object.fromEntries(keep.map((r) => [r.id, r]))
-    const recipes = costs.map((r) => ({ ...r, keeps_days: k[r.id]?.keeps_days ?? 2, made_to_order: k[r.id]?.made_to_order ?? false }))
-    return { recipes, materials, gas }
+    const all = costs.map((r) => ({ ...r, keeps_days: k[r.id]?.keeps_days ?? 2, made_to_order: k[r.id]?.made_to_order ?? false, active: k[r.id]?.active ?? true }))
+    return { recipes: all.filter((r) => r.active), hidden: all.filter((r) => !r.active), materials, gas }
   })
   const [search, setSearch] = useState('')
   const [form, setForm] = useState<Form | null>(null)
@@ -99,10 +100,25 @@ export default function RecipesPage() {
             </Card>
           ))}
         </div>
+        {data?.hidden.length ? (
+          <div className="mt-6">
+            <h2 className="mb-2 font-bold text-neutral-600">Deleted recipes kept for their records ({data.hidden.length})</h2>
+            <div className="grid gap-2 md:grid-cols-2">
+              {data.hidden.map((r) => (
+                <Card key={r.id} className="flex items-center justify-between gap-2 opacity-70">
+                  <p className="font-semibold">{r.name}</p>
+                  <Button size="sm" variant="secondary" onClick={async () => {
+                    try { await q(supabase().rpc('restore_recipe', { p_id: r.id })); toast(`${r.name} restored`); reload() } catch (e) { toast(errorText(e), 'error') }
+                  }}>Restore</Button>
+                </Card>
+              ))}
+            </div>
+          </div>
+        ) : null}
       </Loaded>
 
       <Modal open={!!form} onClose={() => setForm(null)} title={form?.id ? form.name || 'Recipe' : 'New recipe'}
-        footer={<Button className="flex-1" size="lg" busy={busy} onClick={save}>{form?.id ? 'Save details' : 'Create'}</Button>}>
+        footer={<>{form?.id ? <DeleteButton kind="recipe" id={form.id} name={form.name} onDone={() => { setForm(null); reload() }} /> : null}<Button className="flex-1" size="lg" busy={busy} onClick={save}>{form?.id ? 'Save details' : 'Create'}</Button></>}>
         {form ? (
           <>
             <Field label="Recipe name"><Input value={form.name} onChange={(e) => set({ name: e.target.value })} maxLength={80} /></Field>

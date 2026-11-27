@@ -6,6 +6,7 @@ import { errorText, naira, num } from '@/lib/format'
 import { firstError, materialSchema } from '@/lib/schemas'
 import type { Material } from '@/lib/types'
 import { Badge, Button, Card, Empty, Field, Input, Loaded, Modal, NumberInput, PageTitle, q, SearchBox, Select, Toggle, useLoad, useToast } from '@/components/ui'
+import DeleteButton from '@/components/DeleteButton'
 
 type Form = { id?: string; name: string; kind: Material['kind']; purchase_unit: string; purchase_price: string; units_per_purchase: string; base_unit: Material['base_unit']; reorder_level: string; price_estimated: boolean; active: boolean }
 const blank: Form = { name: '', kind: 'ingredient', purchase_unit: '', purchase_price: '', units_per_purchase: '', base_unit: 'g', reorder_level: '0', price_estimated: false, active: true }
@@ -56,7 +57,7 @@ export default function MaterialsPage() {
       </Loaded>
 
       <Modal open={!!form} onClose={() => setForm(null)} title={form?.id ? 'Edit material' : 'New material'}
-        footer={<Button className="flex-1" size="lg" busy={busy} onClick={save}>Save</Button>}>
+        footer={<>{form?.id ? <DeleteButton kind="material" id={form.id} name={form.name} onDone={() => { setForm(null); reload() }} /> : null}<Button className="flex-1" size="lg" busy={busy} onClick={save}>Save</Button></>}>
         {form ? (
           <>
             <Field label="Name"><Input value={form.name} onChange={(e) => set({ name: e.target.value })} maxLength={80} /></Field>
