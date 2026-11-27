@@ -1,0 +1,19 @@
+-- =====================================================================
+-- Delete test data (use once, just before the restaurant starts using the app for real)
+--
+-- KEEPS:   menu and prices, offers, recipes, raw materials, settings, logins, the staff list.
+-- DELETES: sales and receipts, shifts, stock deliveries, issues and counts (stock goes back to zero),
+--          food prepared, expenses, payroll and advances, capital entries, debtors and repayments,
+--          and the activity log. The next receipt will be MW-000001.
+--
+-- This cannot be undone. To use it:
+--   1. Paste this whole file into the Supabase SQL Editor.
+--   2. On the last line, replace  TYPE THE WORDS HERE  with  DELETE ALL TEST DATA
+--      (capital letters, keep the single quotes around the words).
+--   3. Click Run. You should see: "Test data deleted. The next receipt will be MW-000001."
+--
+-- If the words are not exactly right, nothing is deleted.
+-- After it runs, enter the real opening stock (Stock > Receive > Opening stock) and opening
+-- balances (More > Capital) before the first real sale.
+-- =====================================================================
+select private.delete_test_data('TYPE THE WORDS HERE');

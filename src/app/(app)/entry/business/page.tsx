@@ -4,16 +4,19 @@ import { useEffect, useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
 import { errorText, naira } from '@/lib/format'
 import { amountSchema, firstError, settingsSchema } from '@/lib/schemas'
-import { Button, Card, Field, Input, Loaded, NumberInput, PageTitle, q, useLoad, useToast } from '@/components/ui'
+import { Button, Card, Field, Input, Loaded, NumberInput, PageTitle, q, Toggle, useLoad, useToast } from '@/components/ui'
+import { useProfile } from '@/components/AppShell'
 
 interface Fixed { id: string; name: string; annual_amount: number }
 type S = { business_name: string; address: string; phone: string; receipt_footer: string; gas_price_per_kg: string; target_markup_pct: string }
 
 export default function BusinessPage() {
   const toast = useToast()
+  const { role } = useProfile()
+  const isAdmin = role === 'admin' || role === 'super_admin'
   const { data, loading, error, reload } = useLoad(async () => {
     const [settings, fixed] = await Promise.all([
-      q<Record<string, string | number>>(supabase().from('settings').select('*').eq('id', 1).single()),
+      q<Record<string, string | number | boolean>>(supabase().from('settings').select('*').eq('id', 1).single()),
       q<Fixed[]>(supabase().from('fixed_costs').select('*').order('annual_amount', { ascending: false })),
     ])
     return { settings, fixed }
@@ -43,6 +46,14 @@ export default function BusinessPage() {
     if (!name || /[<>]/.test(name) || r.error) return toast(r.error ?? 'Enter a name', 'error')
     try { await q(supabase().from('fixed_costs').insert({ name: name.slice(0, 80), annual_amount: r.data })); setAdd({ name: '', amount: '' }); reload() } catch (e) { toast(errorText(e), 'error') }
   }
+  async function setRule(on: boolean) {
+    const msg = on
+      ? 'Switch ON: the cashier can only sell food the kitchen has recorded, and drinks that are in stock. Make sure the kitchen has entered today\'s food first. Continue?'
+      : 'Switch OFF: the till will sell items even when the kitchen count shows none left. Continue?'
+    if (!window.confirm(msg)) return
+    try { await q(supabase().rpc('set_sell_only_prepared', { p_on: on })); toast(on ? 'The till now sells only what is available' : 'The till limit is off'); reload() }
+    catch (e) { toast(errorText(e), 'error') }
+  }
   const annual = (data?.fixed ?? []).reduce((t, f) => t + Number(f.annual_amount), 0)
 
   return (
@@ -63,6 +74,15 @@ export default function BusinessPage() {
                 <Field label="Target markup (%)" hint="Items below this are flagged"><NumberInput value={s.target_markup_pct} onChange={(e) => setS({ ...s, target_markup_pct: e.target.value })} /></Field>
               </div>
               <Button size="lg" className="w-full" busy={busy} onClick={save}>Save</Button>
+            </Card>
+            <Card className="space-y-2 lg:col-span-2">
+              <h2 className="font-bold">Kitchen and till</h2>
+              {isAdmin ? (
+                <Toggle label="Cashier can only sell what the kitchen has prepared (and drinks in stock)" checked={!!data?.settings.sell_only_prepared} onChange={setRule} />
+              ) : (
+                <p className="text-sm">Cashier limited to what the kitchen has prepared: <b>{data?.settings.sell_only_prepared ? 'On' : 'Off'}</b>. Only the admin can change this.</p>
+              )}
+              <p className="text-xs text-neutral-600">When on, each menu item shows how many are left on the Sell screen and counts down with every sale. Items made to order are never limited.</p>
             </Card>
             <Card>
               <h2 className="font-bold">Fixed costs (budget)</h2>

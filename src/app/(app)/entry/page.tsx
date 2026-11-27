@@ -9,7 +9,10 @@ const LINKS = [
   { href: '/entry/recipes', label: 'Recipes', hint: 'Ingredients, quantities and batch yield' },
   { href: '/entry/expenses', label: 'Expenses', hint: 'Rent, power, fuel, levies and other money out' },
   { href: '/stock/receive', label: 'Stock', hint: 'Goods received, issues to kitchen, stock count' },
-  { href: '/entry/business', label: 'Business Info', hint: 'Receipt details, gas price, fixed costs' },
+  { href: '/kitchen', label: 'Kitchen', hint: 'Food cooked and ready, spoilage, end of day count' },
+  { href: '/debtors', label: 'Debtors', hint: 'Approve customers for credit, set limits, record payments' },
+  { href: '/kitchen/report', label: 'Kitchen and Stock Report', hint: 'Cooked, sold, left; ingredients against recipes' },
+  { href: '/entry/business', label: 'Business Info', hint: 'Receipt details, gas price, fixed costs, till limit' },
 ]
 
 export default function EntryHome() {

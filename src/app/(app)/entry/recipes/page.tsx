@@ -7,18 +7,21 @@ import { amountSchema, firstError, qtySchema, recipeSchema } from '@/lib/schemas
 import type { RecipeCost, RecipeLineCost } from '@/lib/types'
 import { Badge, Button, Card, Field, Input, Loaded, Modal, NumberInput, PageTitle, q, SearchBox, Select, Toggle, useLoad, useToast } from '@/components/ui'
 
-type Form = { id?: string; name: string; yield_qty: string; yield_unit: string; quantities_estimated: boolean }
+type Form = { id?: string; name: string; yield_qty: string; yield_unit: string; quantities_estimated: boolean; keeps_days: string; made_to_order: boolean }
 interface Opt { id: string; name: string; base_unit?: string; yield_unit?: string }
 type Kind = RecipeLineCost['kind']
 
 export default function RecipesPage() {
   const toast = useToast()
   const { data, loading, error, reload } = useLoad(async () => {
-    const [recipes, materials, gas] = await Promise.all([
+    const [costs, materials, gas, keep] = await Promise.all([
       q<RecipeCost[]>(supabase().rpc('recipe_costs')),
       q<Opt[]>(supabase().from('materials').select('id, name, base_unit').eq('active', true).order('name')),
       q<Opt[]>(supabase().from('gas_settings').select('id, name').order('burn_rate_kg_per_min')),
+      q<{ id: string; keeps_days: number; made_to_order: boolean }[]>(supabase().from('recipes').select('id, keeps_days, made_to_order')),
     ])
+    const k = Object.fromEntries(keep.map((r) => [r.id, r]))
+    const recipes = costs.map((r) => ({ ...r, keeps_days: k[r.id]?.keeps_days ?? 2, made_to_order: k[r.id]?.made_to_order ?? false }))
     return { recipes, materials, gas }
   })
   const [search, setSearch] = useState('')
@@ -30,10 +33,10 @@ export default function RecipesPage() {
   const current = form?.id ? data?.recipes.find((r) => r.id === form.id) : undefined
 
   const loadLines = async (id: string) => setLines(await q<RecipeLineCost[]>(supabase().rpc('recipe_line_costs', { p_recipe: id })))
-  async function open(r?: RecipeCost) {
+  async function open(r?: RecipeCost & { keeps_days: number; made_to_order: boolean }) {
     setLines([]); setLine({ kind: 'material', ref: '', qty: '', cost: '', label: '' })
-    if (!r) return setForm({ name: '', yield_qty: '', yield_unit: 'Plate', quantities_estimated: false })
-    setForm({ id: r.id, name: r.name, yield_qty: String(Number(r.yield_qty)), yield_unit: r.yield_unit, quantities_estimated: r.quantities_estimated })
+    if (!r) return setForm({ name: '', yield_qty: '', yield_unit: 'Plate', quantities_estimated: false, keeps_days: '2', made_to_order: false })
+    setForm({ id: r.id, name: r.name, yield_qty: String(Number(r.yield_qty)), yield_unit: r.yield_unit, quantities_estimated: r.quantities_estimated, keeps_days: String(r.keeps_days), made_to_order: r.made_to_order })
     try { await loadLines(r.id) } catch (e) { toast(errorText(e), 'error') }
   }
   async function save() {
@@ -108,6 +111,10 @@ export default function RecipesPage() {
               <Field label="Unit"><Input value={form.yield_unit} onChange={(e) => set({ yield_unit: e.target.value })} maxLength={30} placeholder="Plate, Piece, Serving" /></Field>
             </div>
             <Toggle label="Quantities are estimates (not yet measured)" checked={form.quantities_estimated} onChange={(v) => set({ quantities_estimated: v })} />
+            <Field label="Keeps for (days)" hint="How long cooked food stays good to sell. 1 = today only, 2 = today and tomorrow. Egusi soup: 4. The kitchen is warned about older portions.">
+              <NumberInput inputMode="numeric" value={form.keeps_days} onChange={(e) => set({ keeps_days: e.target.value.replace(/\D/g, '') })} />
+            </Field>
+            <Toggle label="Made to order (the kitchen does not count it, the till never runs out)" checked={form.made_to_order} onChange={(v) => set({ made_to_order: v })} />
             {form.id ? (
               <>
                 <div>

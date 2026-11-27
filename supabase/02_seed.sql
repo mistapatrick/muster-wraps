@@ -344,7 +344,7 @@ insert into public.menu_items (name, category, price, counts_as_meal, sort_order
   ('Chin Chin', 'Pastries', 500, true, 170),
   ('Doughnut', 'Pastries', 100, true, 180),
   ('Cake', 'Pastries', 600, true, 190),
-  ('Beef', 'Proteins', 250, true, 200),
+  ('Beef', 'Proteins', 300, true, 200),
   ('Fish', 'Proteins', 1500, true, 210),
   ('Goat', 'Proteins', 700, true, 220),
   ('Chicken', 'Proteins', 2500, true, 230),
@@ -385,5 +385,8 @@ insert into public.menu_item_components (menu_item_id, recipe_id, material_id, q
   ((select id from public.menu_items where name = 'Chicken'), (select id from public.recipes where name = 'Fried Chicken'), null, 1),
   ((select id from public.menu_items where name = 'Bottle Coke'), null, (select id from public.materials where name = 'Bottle Coke'), 1),
   ((select id from public.menu_items where name = 'Sachet Water'), null, (select id from public.materials where name = 'Sachet Water'), 1);
+-- Offers and keeping times (the kitchen can change these on the menu and recipe screens)
+update public.menu_items set deal_qty = 2, deal_price = 500 where name = 'Beef';
+update public.recipes set keeps_days = 4 where name in ('Egusi Soup','Vegetable Soup','Ogbono Soup');
 delete from public.audit_log;
 commit;

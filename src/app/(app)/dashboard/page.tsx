@@ -12,7 +12,10 @@ interface Perf { name: string; units: number; profit: number }
 interface Marg { name: string; margin_pct: number; profit: number }
 interface Dash {
   meals_24h: number; meals_prev_24h: number; meals_today: number; meals_this_month: number; meals_last_month: number
-  sales_today: { total: number; cash: number; transfer: number; pos: number; orders: number }; sales_yesterday: number
+  sales_today: { total: number; cash: number; transfer: number; pos: number; credit?: number; orders: number }; sales_yesterday: number
+  sell_only_prepared?: boolean
+  kitchen?: { name: string; unit: string; produced: number; sold: number; wasted: number; left: number; old: number }[]
+  debtors?: { owed: number; count: number; overdue_count: number; overdue_amount: number }
   break_even: { daily_fixed: number; contribution: number; meals_needed: number | null }
   performance: { has_sales: boolean; best_selling: Perf | null; best_performing: Perf | null; worst_performing: Perf | null }
   margins: { best_margin: Marg | null; least_margin: Marg | null; below_target: { name: string; markup_pct: number }[] }
@@ -24,6 +27,10 @@ interface Dash {
     stock_adjustments: { name: string; quantity: number; base_unit: string; cost: number }[]
     handover_differences?: { cashier: string; from: string | null; difference: number }[]
     open_too_long?: { cashier: string; opened_at: string }[]
+    issues_pending?: number
+    issues_disputed?: { at: string; by: string | null; note: string }[]
+    old_food?: { name: string; old: number; unit: string; keeps_days: number }[]
+    overdue_debts?: { name: string; balance: number; days: number }[]
   }
 }
 
@@ -53,7 +60,8 @@ export default function DashboardPage() {
   const need = d?.break_even.meals_needed ?? null
   const progress = d && need ? Math.min(100, (Number(d.meals_today) / need) * 100) : 0
   const att = d?.attention
-  const attentionCount = att ? att.low_stock.length + Number(att.pending_voids) + att.shift_differences.length + att.price_changes.length + att.stock_adjustments.length + (att.handover_differences?.length ?? 0) + (att.open_too_long?.length ?? 0) + (d?.margins.below_target.length ?? 0) : 0
+  const attentionCount = att ? att.low_stock.length + Number(att.pending_voids) + att.shift_differences.length + att.price_changes.length + att.stock_adjustments.length + (att.handover_differences?.length ?? 0) + (att.open_too_long?.length ?? 0) + (d?.margins.below_target.length ?? 0)
+    + (Number(att.issues_pending ?? 0) > 0 ? 1 : 0) + (att.issues_disputed?.length ?? 0) + (att.old_food?.length ?? 0) + (att.overdue_debts?.length ?? 0) : 0
   const hide = (v: string) => (quiz ? '? ? ?' : v)
 
   return (
@@ -72,7 +80,7 @@ export default function DashboardPage() {
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <Stat label="Meals sold, last 24 hours" value={hide(num(d.meals_24h))} sub={<Trend now={Number(d.meals_24h)} before={Number(d.meals_prev_24h)} label="the 24 hours before" />} />
               <Stat label="Sales today" value={hide(naira(d.sales_today.total))}
-                sub={<span className="tabular">Cash {naira(d.sales_today.cash)} · Transfer {naira(d.sales_today.transfer)} · POS {naira(d.sales_today.pos)}</span>}>
+                sub={<span className="tabular">Cash {naira(d.sales_today.cash)} · Transfer {naira(d.sales_today.transfer)} · POS {naira(d.sales_today.pos)}{Number(d.sales_today.credit ?? 0) > 0 ? ` · Credit ${naira(d.sales_today.credit)}` : ''}</span>}>
                 <div className="mt-1"><Trend now={Number(d.sales_today.total)} before={Number(d.sales_yesterday)} label="yesterday" money /></div>
               </Stat>
               <Stat label="Break-even today" value={need ? hide(`${num(d.meals_today)} of ${num(need)} meals`) : 'Not set'}
@@ -85,7 +93,38 @@ export default function DashboardPage() {
               <Stat label="Net profit this month" value={hide(naira(d.month.net_profit))} tone={Number(d.month.net_profit) >= 0 ? 'good' : 'bad'}
                 sub={<span className="tabular">{Number(d.month.net_profit) >= 0 ? '▲ Profit' : '▼ Loss'} · Sales {naira(d.month.sales)} · Gross profit {naira(d.month.gross_profit)}</span>} />
               <Stat label="Cash and bank" value={hide(naira(Number(d.cash) + Number(d.bank)))} sub={<span className="tabular">Cash at hand {naira(d.cash)} · Bank {naira(d.bank)}</span>} />
+              {d.debtors ? (
+                <Stat label="Owed by debtors" value={hide(naira(d.debtors.owed))} tone={Number(d.debtors.overdue_count) > 0 ? 'bad' : undefined}
+                  sub={<Link href="/debtors" className="underline">{num(d.debtors.count)} customer{Number(d.debtors.count) === 1 ? '' : 's'} owing{Number(d.debtors.overdue_count) > 0 ? ` · ${num(d.debtors.overdue_count)} over 30 days (${naira(d.debtors.overdue_amount)})` : ''}</Link>} />
+              ) : null}
             </div>
+
+            {d.kitchen ? (
+              <Card>
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-lg font-bold">Kitchen today</h2>
+                  <Link href="/kitchen/report" className="text-sm font-semibold underline">Full kitchen and stock report</Link>
+                </div>
+                <p className="mb-2 text-xs text-neutral-600">Till limited to what the kitchen prepared: <b>{d.sell_only_prepared ? 'On' : 'Off'}</b> (change in Data Entry &gt; Business Info)</p>
+                {d.kitchen.some((k) => Number(k.produced) || Number(k.sold) || Number(k.left)) ? (
+                  <div className="-mx-4 overflow-x-auto px-4">
+                    <table className="w-full text-sm">
+                      <thead><tr className="border-b border-neutral-300 text-left text-xs text-neutral-600"><th className="py-1.5">Food</th><th className="text-right">Cooked</th><th className="text-right">Sold</th><th className="text-right">Left</th></tr></thead>
+                      <tbody>
+                        {d.kitchen.filter((k) => Number(k.produced) || Number(k.sold) || Number(k.left) || Number(k.wasted)).map((k) => (
+                          <tr key={k.name} className="tabular border-b border-neutral-100">
+                            <td className="py-1.5 font-medium">{k.name}{Number(k.wasted) ? <span className="block text-xs font-normal text-wrap">{num(k.wasted)} written off</span> : null}</td>
+                            <td className="text-right">{hide(num(k.produced))}</td><td className="text-right">{hide(num(k.sold))}</td>
+                            <td className={`text-right font-bold ${Number(k.left) <= 0 ? 'text-wrap' : ''}`}>{hide(num(Math.max(Number(k.left), 0)))}{Number(k.old) > 0 ? ' *' : ''}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {d.kitchen.some((k) => Number(k.old) > 0) ? <p className="mt-1 text-xs text-neutral-600">* includes food older than it keeps</p> : null}
+                  </div>
+                ) : <p className="text-sm text-neutral-600">The kitchen has not recorded any food today.</p>}
+              </Card>
+            ) : null}
 
             <div className="pt-2">
               <h2 className="mb-2 text-lg font-bold">Your menu</h2>
@@ -113,6 +152,10 @@ export default function DashboardPage() {
               </div>
               {attentionCount && att ? (
                 <ul className="divide-y divide-neutral-100 text-sm">
+                  {(att.issues_disputed ?? []).map((x, i) => <li key={'d' + i} className="py-2"><Link href="/kitchen/issues" className="font-semibold text-wrap underline">Kitchen reported a shortfall on a store issue ({dateTime(x.at)}): &quot;{x.note}&quot;{x.by ? ` (${x.by})` : ''}</Link></li>)}
+                  {Number(att.issues_pending ?? 0) > 0 ? <li className="py-2"><Link href="/kitchen/issues" className="underline">{att.issues_pending} store issue{Number(att.issues_pending) === 1 ? '' : 's'} not confirmed by the kitchen after 6 hours</Link></li> : null}
+                  {(att.old_food ?? []).map((f) => <li key={'f' + f.name} className="tabular py-2">Older food: <b>{f.name}</b>, {num(f.old)} {f.unit} cooked more than {f.keeps_days} days ago</li>)}
+                  {(att.overdue_debts ?? []).map((x) => <li key={'od' + x.name} className="tabular py-2"><Link href="/debtors" className="underline"><b>{x.name}</b> owes {naira(x.balance)}, running {x.days} days</Link></li>)}
                   {Number(att.pending_voids) > 0 ? <li className="py-2"><Link href="/approvals" className="font-semibold text-wrap underline">{att.pending_voids} void request{Number(att.pending_voids) === 1 ? '' : 's'} waiting for your decision</Link></li> : null}
                   {(att.open_too_long ?? []).map((s, i) => <li key={'o' + i} className="py-2"><Link href="/approvals" className="font-semibold text-wrap underline">{s.cashier}&apos;s shift has been open since {dateTime(s.opened_at)}. Close it from Approvals</Link></li>)}
                   {(att.handover_differences ?? []).map((s, i) => <li key={'h' + i} className="tabular py-2">Handover {Number(s.difference) < 0 ? 'short' : 'over'} by <b>{naira(Math.abs(Number(s.difference)))}</b> when {s.cashier} took the till{s.from ? ` from ${s.from}` : ''}</li>)}

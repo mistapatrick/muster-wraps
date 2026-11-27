@@ -9,7 +9,7 @@ const text = (max: number, label = 'This field') =>
 const required = (max: number, label: string) => text(max, label).min(1, `${label} is required`)
 const money = (label = 'Amount') =>
   z.coerce.number({ message: `${label} must be a number` }).min(0, `${label} cannot be negative`).max(1_000_000_000, `${label} is too large`)
-const positive = (label = 'Amount') => money(label).gt(0, `${label} must be above zero`)
+export const positive = (label = 'Amount') => money(label).gt(0, `${label} must be above zero`)
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Choose a date')
 
 export const loginSchema = z.object({
@@ -35,13 +35,19 @@ export const menuItemSchema = z.object({
   price: money('Price'),
   counts_as_meal: z.boolean(),
   active: z.boolean(),
-})
+  deal_qty: z.coerce.number().int('Offer quantity must be a whole number').min(2, 'An offer is for 2 or more').max(100).nullable(),
+  deal_price: money('Offer price').nullable(),
+}).refine((v) => (v.deal_qty == null) === (v.deal_price == null), 'Give both the offer quantity and the offer price, or neither')
+  .refine((v) => v.deal_qty == null || v.deal_price == null || v.deal_price < v.deal_qty * v.price,
+    'The offer price should be less than buying them one by one')
 
 export const recipeSchema = z.object({
   name: required(80, 'Name'),
   yield_qty: positive('Batch yield'),
   yield_unit: required(30, 'Yield unit'),
   quantities_estimated: z.boolean(),
+  keeps_days: z.coerce.number().int('Whole days only').min(1, 'At least 1 day').max(30, 'At most 30 days'),
+  made_to_order: z.boolean(),
 })
 
 export const expenseSchema = z
@@ -87,11 +93,19 @@ export const newUserSchema = z.object({
   email: z.string().trim().toLowerCase().email('Enter a valid email address').max(120),
   password: z.string().min(10, 'Password must be at least 10 characters').max(72),
   full_name: required(80, 'Full name'),
-  role: z.enum(['super_admin', 'admin', 'cashier', 'storekeeper', 'data_entry']),
+  role: z.enum(['super_admin', 'admin', 'cashier', 'storekeeper', 'data_entry', 'kitchen']),
 })
 export const passwordSchema = z.object({
   user_id: z.string().uuid(),
   password: z.string().min(10, 'Password must be at least 10 characters').max(72),
+})
+
+export const debtorSchema = z.object({
+  name: required(80, 'Name').min(2, 'Name is too short'),
+  phone: text(40, 'Phone'),
+  credit_limit: money('Credit limit').max(100_000_000, 'Credit limit is too large'),
+  note: text(200, 'Note'),
+  active: z.boolean(),
 })
 
 export const qtySchema = positive('Quantity')

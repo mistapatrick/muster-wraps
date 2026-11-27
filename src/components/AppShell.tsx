@@ -41,6 +41,8 @@ const ICONS: Record<string, string> = {
   more: 'M5 12h.01M12 12h.01M19 12h.01',
   home: 'M4 11l8-7 8 7v9h-5v-6H9v6H4v-9Z',
   chart: 'M5 20V10m7 10V4m7 16v-7',
+  book: 'M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3V4Zm0 13a3 3 0 0 1 3-3h11M9 8h6',
+  pot: 'M4 10h16v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5v-5Zm-2 0h20M9 6c0-1 1-1 1-2m4 2c0-1 1-1 1-2',
 }
 function Icon({ name }: { name: string }) {
   return (
@@ -126,7 +128,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
   }
 
   const nav = NAV[profile.role]
-  const isActive = (href: string) => pathname === href || (href !== '/entry' && pathname.startsWith(href + '/')) || (href === '/stock/levels' && pathname.startsWith('/stock/') && !nav.some((n) => n.href === pathname))
+  const isActive = (href: string) => pathname === href || (href !== '/entry' && href !== '/kitchen' && pathname.startsWith(href + '/')) || (href === '/stock/levels' && pathname.startsWith('/stock/') && !nav.some((n) => n.href === pathname))
   const allowed = pathname !== '/' && canOpen(profile.role, pathname)
 
   return (

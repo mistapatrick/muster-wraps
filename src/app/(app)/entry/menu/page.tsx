@@ -2,26 +2,28 @@
 
 import { useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
-import { errorText, naira, pct } from '@/lib/format'
+import { errorText, lineTotal, naira, offerText, pct } from '@/lib/format'
 import { firstError, menuItemSchema, qtySchema } from '@/lib/schemas'
 import type { MenuCost } from '@/lib/types'
 import { Badge, Button, Card, Field, Input, Loaded, Modal, NumberInput, PageTitle, q, Select, Toggle, useLoad, useToast } from '@/components/ui'
 
 const CATS = ['Meals', 'Soup & Swallow', 'Proteins', 'Pastries', 'Drinks'] as const
-type Form = { id?: string; name: string; category: (typeof CATS)[number]; price: string; counts_as_meal: boolean; active: boolean }
+type Form = { id?: string; name: string; category: (typeof CATS)[number]; price: string; counts_as_meal: boolean; active: boolean; deal_qty: string; deal_price: string }
 interface Comp { id: string; recipe_id: string | null; material_id: string | null; quantity: number }
 interface Opt { id: string; name: string }
 
 export default function MenuPage() {
   const toast = useToast()
   const { data, loading, error, reload } = useLoad(async () => {
-    const [items, recipes, materials, settings] = await Promise.all([
+    const [items, recipes, materials, settings, deals] = await Promise.all([
       q<MenuCost[]>(supabase().rpc('menu_costs')),
       q<Opt[]>(supabase().from('recipes').select('id, name').order('name')),
       q<Opt[]>(supabase().from('materials').select('id, name').eq('kind', 'resale').order('name')),
       q<{ target_markup_pct: number }>(supabase().from('settings').select('target_markup_pct').eq('id', 1).single()),
+      q<{ id: string; deal_qty: number | null; deal_price: number | null }[]>(supabase().from('menu_items').select('id, deal_qty, deal_price')),
     ])
-    return { items, recipes, materials, target: Number(settings.target_markup_pct) }
+    const deal = Object.fromEntries(deals.map((d) => [d.id, d]))
+    return { items: items.map((i) => ({ ...i, deal_qty: deal[i.id]?.deal_qty ?? null, deal_price: deal[i.id]?.deal_price ?? null })), recipes, materials, target: Number(settings.target_markup_pct) }
   })
   const [form, setForm] = useState<Form | null>(null)
   const [comps, setComps] = useState<Comp[]>([])
@@ -32,15 +34,16 @@ export default function MenuPage() {
 
   async function open(item?: MenuCost) {
     setAdd({ ref: '', qty: '1' })
-    if (!item) { setComps([]); return setForm({ name: '', category: 'Meals', price: '', counts_as_meal: true, active: true }) }
-    setForm({ id: item.id, name: item.name, category: item.category as Form['category'], price: String(item.price), counts_as_meal: item.counts_as_meal, active: item.active })
+    if (!item) { setComps([]); return setForm({ name: '', category: 'Meals', price: '', counts_as_meal: true, active: true, deal_qty: '', deal_price: '' }) }
+    setForm({ id: item.id, name: item.name, category: item.category as Form['category'], price: String(item.price), counts_as_meal: item.counts_as_meal, active: item.active,
+      deal_qty: item.deal_qty == null ? '' : String(item.deal_qty), deal_price: item.deal_price == null ? '' : String(item.deal_price) })
     try { setComps(await q<Comp[]>(supabase().from('menu_item_components').select('id, recipe_id, material_id, quantity').eq('menu_item_id', item.id))) }
     catch (e) { toast(errorText(e), 'error') }
   }
 
   async function save() {
     if (!form) return
-    const { data: v, error: invalid } = firstError(menuItemSchema, form)
+    const { data: v, error: invalid } = firstError(menuItemSchema, { ...form, deal_qty: form.deal_qty === '' ? null : form.deal_qty, deal_price: form.deal_price === '' ? null : form.deal_price })
     if (!v) return toast(invalid!, 'error')
     setBusy(true)
     try {
@@ -83,6 +86,7 @@ export default function MenuPage() {
                 <div className="flex items-start justify-between gap-2">
                   <div><p className="font-semibold">{i.name}</p><p className="text-xs text-neutral-500">{i.category}</p></div>
                   <p className="tabular text-lg font-bold">{naira(i.price)}</p>
+                  {i.deal_qty ? <p className="text-xs font-semibold text-ring">{offerText(i.deal_qty, i.deal_price)}</p> : null}
                 </div>
                 <div className="tabular mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
                   <span>Cost {naira(i.unit_cost)}</span>
@@ -118,6 +122,17 @@ export default function MenuPage() {
                 </div>
               </div>
             ) : null}
+            <div className="rounded-xl border border-neutral-200 p-3">
+              <p className="text-sm font-semibold">Offer (optional)</p>
+              <p className="mb-2 text-xs text-neutral-600">For example beef at ₦300 each, or 2 for ₦500. Leave both empty for no offer.</p>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Buy how many"><NumberInput inputMode="numeric" value={form.deal_qty} onChange={(e) => set({ deal_qty: e.target.value.replace(/\D/g, '') })} placeholder="2" /></Field>
+                <Field label="For (₦)"><NumberInput value={form.deal_price} onChange={(e) => set({ deal_price: e.target.value.replace(/[^\d.]/g, '') })} placeholder="500" /></Field>
+              </div>
+              {form.deal_qty && form.deal_price && form.price ? (
+                <p className="tabular mt-2 text-xs text-neutral-700">Till charges: 1 = {naira(Number(form.price))} · {Number(form.deal_qty)} = {naira(Number(form.deal_price))} · {Number(form.deal_qty) + 1} = {naira(lineTotal(Number(form.deal_qty) + 1, Number(form.price), Number(form.deal_qty), Number(form.deal_price)))}</p>
+              ) : null}
+            </div>
             <Toggle label="Counts as a meal on the dashboard" checked={form.counts_as_meal} onChange={(v) => set({ counts_as_meal: v })} />
             <Toggle label="On the menu (cashier can sell it)" checked={form.active} onChange={(v) => set({ active: v })} />
             {form.id ? (

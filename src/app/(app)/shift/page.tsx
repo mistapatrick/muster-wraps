@@ -79,8 +79,11 @@ export default function ShiftPage() {
             <Row label="Sales recorded" value={String(data.sales_count ?? 0)} />
             <Row label="Transfer" value={naira(data.transfer)} indent />
             <Row label="POS" value={naira(data.pos)} indent />
+            {Number(data.credit ?? 0) > 0 ? <Row label="On credit (no money received)" value={naira(data.credit)} indent /> : null}
+            {Number(data.repayments_cash ?? 0) > 0 ? <Row label="Debt payments in cash (in the till)" value={naira(data.repayments_cash)} indent /> : null}
+            {Number(data.repayments_other ?? 0) > 0 ? <Row label="Debt payments by transfer or POS" value={naira(data.repayments_other)} indent /> : null}
           </Card>
-          <Field label="1. Cash counted in the till now (₦)" hint="Count everything in the till, including the float you started with. The app compares it after you submit.">
+          <Field label="1. Cash counted in the till now (₦)" hint="Count everything in the till, including the float you started with and any cash debtors paid. The app compares it after you submit.">
             <NumberInput value={counted} onChange={(e) => setCounted(e.target.value.replace(/[^\d.]/g, ''))} placeholder="0" />
           </Field>
           <Field label="2. Cash to leave in the till for the next shift (₦)" hint="Usually the same float you started with, so the next cashier has change.">

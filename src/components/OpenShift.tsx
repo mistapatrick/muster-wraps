@@ -19,6 +19,9 @@ export interface ShiftSummary {
   cash?: number
   transfer?: number
   pos?: number
+  credit?: number
+  repayments_cash?: number
+  repayments_other?: number
   last_close?: { cashier: string; closed_at: string; cash_left: number } | null
   others_open?: { cashier: string; opened_at: string }[]
 }

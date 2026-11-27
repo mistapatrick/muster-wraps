@@ -9,6 +9,7 @@ import { amountSchema, firstError, qtySchema } from '@/lib/schemas'
 import { useRequestRef } from '@/lib/ref'
 import type { Account, StockLevel } from '@/lib/types'
 import { Badge, Button, Card, Empty, Field, Input, Loaded, NumberInput, PageTitle, q, SearchBox, Select, useLoad, useToast } from '@/components/ui'
+import IssueList from '@/components/IssueList'
 
 const TABS = [
   { key: 'levels', label: 'Stock' }, { key: 'receive', label: 'Receive' }, { key: 'issue', label: 'Issue' },
@@ -131,7 +132,7 @@ function Issue({ items, done }: { items: StockLevel[]; done: () => void }) {
   const toast = useToast()
   const req = useRequestRef()
   const [lines, setLines] = useState<{ id: string; qty: string }[]>([{ id: '', qty: '' }])
-  const [note, setNote] = useState(''); const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState(''); const [busy, setBusy] = useState(false); const [sent, setSent] = useState(0)
   const set = (i: number, patch: Partial<{ id: string; qty: string }>) => setLines((l) => l.map((x, j) => (j === i ? { ...x, ...patch } : x)))
   async function save() {
     const filled = lines.filter((l) => l.id && l.qty)
@@ -142,13 +143,13 @@ function Issue({ items, done }: { items: StockLevel[]; done: () => void }) {
       const details = { p_items: filled.map((l) => ({ material_id: l.id, quantity: Number(l.qty) })), p_note: note.trim() }
       const n = await q<number>(supabase().rpc('issue_stock', { ...details, p_ref: req.refFor(details) }))
       req.reset()
-      toast(`${n} item${n === 1 ? '' : 's'} issued to the kitchen`)
-      setLines([{ id: '', qty: '' }]); setNote(''); done()
+      toast(`${n} item${n === 1 ? '' : 's'} issued. The kitchen will confirm.`)
+      setLines([{ id: '', qty: '' }]); setNote(''); setSent((x) => x + 1); done()
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
   }
   return (
     <div className="max-w-xl space-y-4">
-      <PageTitle title="Issue to Kitchen" hint="Record what leaves the store for cooking." />
+      <PageTitle title="Issue to Kitchen" hint="Record what leaves the store for cooking. The kitchen then confirms it received everything." />
       {lines.map((l, i) => {
         const item = items.find((m) => m.id === l.id)
         return (
@@ -165,6 +166,7 @@ function Issue({ items, done }: { items: StockLevel[]; done: () => void }) {
       <Button variant="secondary" className="w-full" onClick={() => setLines((l) => [...l, { id: '', qty: '' }])}>+ Add another item</Button>
       <Field label="Note (optional)"><Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} placeholder="Morning cooking" /></Field>
       <Button size="lg" className="w-full" busy={busy} onClick={save}>Issue to kitchen</Button>
+      <div className="pt-4"><IssueList canConfirm={false} refreshKey={sent} /></div>
     </div>
   )
 }

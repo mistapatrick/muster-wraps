@@ -7,6 +7,8 @@ insert into auth.users (id, email) values
 update public.profiles set active = true, role = case right(id::text,1)
   when '1' then 'super_admin' when '2' then 'admin' when '3' then 'cashier' when '4' then 'storekeeper' else 'data_entry' end::app_role,
   full_name = 'User ' || right(id::text,1);
+-- The older checks below sell without cooking first, so the kitchen rule starts switched off.
+update public.settings set sell_only_prepared = false;
 
 \echo '== ADMIN: costs vs spreadsheet =='
 set role authenticated;
@@ -179,3 +181,208 @@ set role authenticated;
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000002',false) is null;
 do $$ begin perform count(*) from request_log; raise exception 'FAIL'; exception when insufficient_privilege then raise notice 'ok: request log hidden from app users'; end $$;
 reset role;
+
+-- =====================================================================
+\echo '== KITCHEN, AVAILABILITY, OFFERS, CREDIT AND DEBTORS =='
+-- =====================================================================
+insert into auth.users (id, email) values ('00000000-0000-0000-0000-000000000006','kitchen');
+update public.profiles set active = true, role = 'kitchen', full_name = 'Cook Six' where id = '00000000-0000-0000-0000-000000000006';
+create function pg_temp.fails(p_sql text, p_label text, p_like text default '%') returns void language plpgsql as $$
+begin
+  execute p_sql;
+  raise exception 'FAIL: % was allowed', p_label;
+exception when others then
+  if sqlerrm like 'FAIL:%' then raise; end if;
+  if sqlerrm not like p_like then raise exception 'FAIL: % refused for the wrong reason: %', p_label, sqlerrm; end if;
+  raise notice 'ok: % (%)', p_label, left(sqlerrm, 100);
+end $$;
+create function pg_temp.ok(p_cond boolean, p_label text, p_detail text default '') returns void language plpgsql as $$
+begin
+  if p_cond is not true then raise exception 'FAIL: % %', p_label, p_detail; end if;
+  raise notice 'ok: % %', p_label, p_detail;
+end $$;
+create function pg_temp.as_user(n int) returns void language sql as $$
+  select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000' || n, false)::void $$;
+create function pg_temp.item(p text) returns jsonb language sql as $$
+  select jsonb_build_object('menu_item_id', (select id from public.menu_items where name = p), 'quantity', 1) $$;
+create function pg_temp.cart(p text, q int) returns jsonb language sql as $$
+  select jsonb_build_array(jsonb_build_object('menu_item_id', (select id from public.menu_items where name = p), 'quantity', q)) $$;
+create function pg_temp.rid(p text) returns uuid language sql security definer as $$
+  select id from public.recipes where name = p $$;
+create function pg_temp.ready(p text) returns numeric language sql security definer as $$
+  select ready_qty from public.recipes where name = p $$;
+-- Start this section from a clean kitchen
+delete from public.prepared_movements;
+update public.recipes set ready_qty = 0;
+
+set role authenticated;
+select pg_temp.as_user(3);
+select pg_temp.fails('select set_sell_only_prepared(true)', 'cashier cannot switch the kitchen rule');
+select pg_temp.as_user(2);
+select set_sell_only_prepared(true);
+select pg_temp.ok((dashboard('today')->>'sell_only_prepared')::boolean, 'admin switched on: sell only what is prepared');
+
+\echo '-- Store issues to the kitchen; the kitchen confirms or reports a shortfall'
+select pg_temp.as_user(4);
+select issue_stock(jsonb_build_array(jsonb_build_object('material_id',(select id from stock_levels where name='Rice'),'quantity',1000)), 'Lunch rice');
+select issue_stock(jsonb_build_array(jsonb_build_object('material_id',(select id from stock_levels where name='Sugar'),'quantity',100)), 'Sugar for pastry');
+select pg_temp.ok(jsonb_array_length(kitchen_issues()) >= 2, 'storekeeper sees the issues waiting');
+select pg_temp.fails($$select confirm_issue((select id from issue_batches where note='Lunch rice'), true)$$, 'storekeeper cannot confirm for the kitchen');
+select pg_temp.as_user(6);
+select pg_temp.ok((select count(*) from materials) = 0, 'kitchen cannot see raw material prices');
+select pg_temp.fails('select menu_costs()', 'kitchen cannot read menu costs');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Buns',1),'cash',100)$$, 'kitchen cannot sell');
+select confirm_issue((select id from issue_batches where note='Lunch rice'), true);
+select confirm_issue((select id from issue_batches where note='Lunch rice'), true);
+select pg_temp.fails($$select confirm_issue((select id from issue_batches where note='Sugar for pastry'), false, '')$$, 'a shortfall needs a note');
+select confirm_issue((select id from issue_batches where note='Sugar for pastry'), false, 'Only 80 g arrived');
+select pg_temp.fails($$select confirm_issue((select id from issue_batches where note='Sugar for pastry'), true)$$, 'cannot flip a reported shortfall');
+select pg_temp.ok((select status from issue_batches where note='Lunch rice') = 'confirmed', 'rice issue confirmed by the kitchen');
+select pg_temp.as_user(5);
+select issue_stock(jsonb_build_array(jsonb_build_object('material_id',(select id from stock_levels where name='Rice'),'quantity',100)), 'Own issue');
+select pg_temp.fails($$select confirm_issue((select id from issue_batches where note='Own issue'), true)$$, 'data entry cannot confirm an issue they made themselves');
+
+\echo '-- Kitchen records what it prepared'
+select pg_temp.as_user(6);
+select record_production(pg_temp.rid('Jollof Rice'), 5, 'Lunch', '11111111-0000-4000-8000-000000000001');
+select record_production(pg_temp.rid('Jollof Rice'), 5, 'Lunch', '11111111-0000-4000-8000-000000000001');
+select record_production(pg_temp.rid('Egusi Soup'), 3);
+select record_production(pg_temp.rid('Semo'), 10);
+select pg_temp.fails($$select record_production(pg_temp.rid('Semo'), 0)$$, 'zero production refused');
+select pg_temp.ok(pg_temp.ready('Jollof Rice') = 5, 'retried production counted once', pg_temp.ready('Jollof Rice')::text);
+select pg_temp.ok(jsonb_array_length(prepared_balances()) > 5, 'kitchen balance list', jsonb_array_length(prepared_balances())::text);
+
+\echo '-- Cashier sees what is available, and it counts down'
+select pg_temp.as_user(3);
+select open_shift(2000, 'Kitchen test') ->> 'opening_float' as float;
+select (menu_availability()->'items'->>(select id::text from menu_items where name='Jollof Rice')) as jollof_available,
+       (menu_availability()->'items'->>(select id::text from menu_items where name='Egusi + Semo')) as egusi_semo_available,
+       (menu_availability()->'items'->>(select id::text from menu_items where name='Bottle Coke')) as coke_available;
+select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Egusi + Semo'))::int = 3, 'Egusi + Semo limited by the soup (3)');
+select create_sale(pg_temp.cart('Jollof Rice', 2), 'cash', 2400) ->> 'total' as jollof_cash_sale;
+select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Jollof Rice'))::int = 3, 'Jollof counted down to 3');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 4), 'cash', 10000)$$, 'cannot sell more Jollof than prepared', 'Not enough Jollof Rice ready: 3 left%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Beef', 1), 'cash', 1000)$$, 'cannot sell beef before it is fried', 'Not enough Fried Beef%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Bottle Coke', 500), 'cash', 1000000)$$, 'cannot sell more Coke than in stock', 'Not enough Bottle Coke in stock%');
+select pg_temp.fails($$select create_sale(jsonb_build_array(pg_temp.item('Buns'), pg_temp.item('Buns')), 'pos', 0)$$, 'same item twice in a cart refused');
+select pg_temp.as_user(6);
+select record_production(pg_temp.rid('Fried Beef'), 10);
+select record_production(pg_temp.rid('Buns'), 20);
+
+\echo '-- Offer: beef N300 each or 2 for N500, so 3 beef = N800'
+select pg_temp.as_user(3);
+select create_sale(pg_temp.cart('Beef', 3), 'cash', 1000) as beef_sale \gset
+select pg_temp.ok((:'beef_sale'::jsonb->>'total')::numeric = 800, 'three beef cost N800', :'beef_sale'::jsonb->>'total');
+select pg_temp.ok((:'beef_sale'::jsonb->'lines'->0->>'discount')::numeric = 100, 'receipt shows N100 saved by the offer');
+select pg_temp.ok(pg_temp.ready('Fried Beef') = 7, 'beef counted down to 7');
+
+\echo '-- Debtors: approved list, limit, repayment, days running and days to clear'
+select pg_temp.fails($$insert into debtors (name, credit_limit) values ('Cashier friend', 100000)$$, 'cashier cannot add a debtor');
+select pg_temp.as_user(5);
+insert into debtors (name, phone, credit_limit, client_ref) values ('Mallam Sani', '08030000000', 3000, '22222222-0000-4000-8000-000000000001') on conflict (client_ref) do nothing;
+insert into debtors (name, phone, credit_limit, client_ref) values ('Mallam Sani', '08030000000', 3000, '22222222-0000-4000-8000-000000000001') on conflict (client_ref) do nothing;
+insert into debtors (name, credit_limit) values ('Office Canteen', 10000);
+select pg_temp.ok((select count(*) from debtors) = 2, 'debtor retry saved once');
+select pg_temp.as_user(3);
+update debtors set credit_limit = 999999;
+select pg_temp.ok((select max(credit_limit) from debtors) = 10000, 'cashier cannot raise a limit (no rows changed)');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'credit', 0)$$, 'credit sale needs a debtor', 'Choose an approved debtor%');
+select create_sale(pg_temp.cart('Jollof Rice', 2), 'credit', 0, null, (select id from debtors where name='Mallam Sani')) as credit_sale \gset
+select pg_temp.ok(:'credit_sale'::jsonb->>'debtor' = 'Mallam Sani' and (:'credit_sale'::jsonb->>'debtor_balance')::numeric = 2400, 'credit receipt shows debtor and balance 2,400');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'credit', 0, null, (select id from debtors where name='Mallam Sani'))$$, 'credit limit enforced', 'Mallam Sani can only take ₦600 more%');
+select pg_temp.fails($$select record_repayment((select id from debtors where name='Mallam Sani'), 5000, 'cash')$$, 'cannot pay more than owed', '%more than Mallam Sani owes (₦2,400)%');
+select pg_temp.fails($$select record_repayment((select id from debtors where name='Mallam Sani'), 100, 'credit')$$, 'repayment cannot be on credit');
+select record_repayment((select id from debtors where name='Mallam Sani'), 1000, 'cash', 'Part payment', '33333333-0000-4000-8000-000000000001') ->> 'balance_after' as after_first;
+select record_repayment((select id from debtors where name='Mallam Sani'), 1000, 'cash', 'Part payment', '33333333-0000-4000-8000-000000000001') ->> 'balance_after' as after_retry;
+select pg_temp.ok((select count(*) from debt_repayments) = 1, 'repayment retry saved once');
+select pg_temp.ok((shift_summary()->>'credit')::numeric = 2400 and (shift_summary()->>'repayments_cash')::numeric = 1000, 'shift shows credit 2,400 and cash repaid 1,000');
+-- Expected cash: float 2,000 + Jollof 2,400 + beef 800 + repayment 1,000 = 6,200
+select close_shift(6200, 2000, 'Kitchen test close') as closed \gset
+select pg_temp.ok((:'closed'::jsonb->>'expected_cash')::numeric = 6200 and (:'closed'::jsonb->>'difference')::numeric = 0, 'close includes cash repaid by debtors', :'closed');
+select pg_temp.as_user(2);
+select record_repayment((select id from debtors where name='Mallam Sani'), 1400, 'transfer', 'Balance') ->> 'balance_after' as cleared;
+select debtor_ledger((select id from debtors where name='Mallam Sani')) as ledger \gset
+select pg_temp.ok((:'ledger'::jsonb->'debtor'->>'balance')::numeric = 0 and (:'ledger'::jsonb->'sales'->0->>'days_to_clear')::int = 0
+  and (:'ledger'::jsonb->'stats'->>'cleared_count')::int = 1, 'ledger shows the debt cleared, and how long it took', :'ledger'::jsonb->>'stats');
+select pg_temp.fails($$select delete_repayment((select id from debt_repayments where method='cash'))$$, 'payment in a closed shift cannot be removed', '%already closed%');
+select delete_repayment((select id from debt_repayments where method='transfer'));
+select pg_temp.ok((debtor_ledger((select id from debtors where name='Mallam Sani'))->'debtor'->>'balance')::numeric = 1400, 'admin removed a mistaken transfer, balance back to 1,400');
+select record_repayment((select id from debtors where name='Mallam Sani'), 1400, 'transfer', 'Balance again') ->> 'balance_after' as cleared_again;
+
+\echo '-- An old debt shows as overdue on the dashboard'
+select pg_temp.as_user(3);
+select open_shift(2000) ->> 'opening_float';
+select create_sale(pg_temp.cart('Buns', 5), 'credit', 0, null, (select id from debtors where name='Office Canteen')) ->> 'total' as canteen_credit;
+reset role;
+update public.sales set created_at = now() - interval '40 days' where debtor_id = (select id from public.debtors where name = 'Office Canteen');
+set role authenticated;
+select pg_temp.as_user(2);
+select dashboard('today') as dash \gset
+select pg_temp.ok(jsonb_array_length(:'dash'::jsonb->'attention'->'overdue_debts') = 1 and (:'dash'::jsonb->'debtors'->>'owed')::numeric = 500, 'dashboard: N500 owed, one debt over 30 days', :'dash'::jsonb->>'debtors');
+select pg_temp.ok(jsonb_array_length(:'dash'::jsonb->'attention'->'issues_disputed') = 1, 'dashboard: egusi shortfall listed');
+select pg_temp.ok((select (x->>'days_running')::int from jsonb_array_elements(debtors_summary()) x where x->>'name' = 'Office Canteen') = 40, 'canteen debt running 40 days');
+
+\echo '-- Void returns food to the kitchen; write-off, count, old food'
+select decide_void((select id from sales where total = 2400 and payment_method = 'cash' order by created_at desc limit 1), true);
+select pg_temp.ok(pg_temp.ready('Jollof Rice') = 3, 'voided Jollof back in the kitchen balance', pg_temp.ready('Jollof Rice')::text);
+select pg_temp.as_user(6);
+select pg_temp.fails($$select write_off_prepared(pg_temp.rid('Egusi Soup'), 1, '')$$, 'write-off needs a reason');
+select pg_temp.fails($$select write_off_prepared(pg_temp.rid('Egusi Soup'), 9, 'spoiled')$$, 'cannot write off more than ready');
+select write_off_prepared(pg_temp.rid('Egusi Soup'), 1, 'Spilled');
+select count_prepared(pg_temp.rid('Semo'), 8, 'Evening count');
+reset role;
+update public.prepared_movements set created_at = now() - interval '6 days'
+ where recipe_id = (select id from public.recipes where name = 'Egusi Soup') and type = 'produce';
+set role authenticated;
+select pg_temp.as_user(6);
+select pg_temp.ok((select (x->>'old_qty')::numeric from jsonb_array_elements(prepared_balances()) x where x->>'name' = 'Egusi Soup') = 2, 'egusi cooked 6 days ago (keeps 4) flagged as old');
+select pg_temp.fails($$select kitchen_report(current_date - 7, current_date)$$, 'kitchen role cannot open the cost report');
+
+\echo '-- Kitchen and stock report for the owner'
+select pg_temp.as_user(5);
+select kitchen_report(current_date - 7, current_date) as rep \gset
+select jsonb_pretty(:'rep'::jsonb->'totals');
+select (x->>'name') as food, x->>'opening' as opening, x->>'produced' as cooked, x->>'sold' as sold, x->>'written_off' as written_off, x->>'count_change' as count_change, x->>'closing' as left_now
+  from jsonb_array_elements(:'rep'::jsonb->'food') x;
+select (x->>'name') as ingredient, x->>'issued' as issued, x->>'expected' as recipes_needed, x->>'difference' as difference, x->>'difference_cost' as naira
+  from jsonb_array_elements(:'rep'::jsonb->'ingredients') x limit 6;
+select (x->>'name') as resale, x->>'received' as received, x->>'sold' as sold, x->>'closing' as closing from jsonb_array_elements(:'rep'::jsonb->'resale') x;
+select pg_temp.ok((select (x->>'closing')::numeric from jsonb_array_elements(:'rep'::jsonb->'food') x where x->>'name'='Jollof Rice') = pg_temp.ready('Jollof Rice'), 'report closing matches the kitchen balance');
+select pg_temp.ok((select (x->>'sold')::numeric from jsonb_array_elements(:'rep'::jsonb->'food') x where x->>'name'='Jollof Rice') = 2, 'report: Jollof sold 2 net of the void (2 cash voided + 2 credit)');
+
+\echo '-- Statements with credit sales and repayments'
+select pg_temp.as_user(2);
+select financial_position(current_date) as pos \gset
+select pg_temp.ok((:'pos'::jsonb->>'difference')::numeric = 0, 'statement of financial position balances with debtors', 'debtors ' || (:'pos'::jsonb->>'debtors'));
+select pg_temp.ok((:'pos'::jsonb->>'debtors')::numeric = 500, 'debtors on the statement = N500');
+select pg_temp.ok((cash_flow(current_date - 60, current_date)->'lines'->>'debt_repayments')::numeric = 2400, 'cash flow shows N2,400 repaid');
+select pg_temp.ok((cash_flow(current_date - 60, current_date)->'lines'->>'sales_credit') is null, 'credit sales are not counted as cash');
+reset role;  -- unit cost is hidden from every app login, so compare as the database owner
+select pg_temp.ok((select profit from item_performance(current_date - 60, current_date) where name = 'Beef') =
+  (select sum(line_total - quantity * unit_cost) from sale_lines where name = 'Beef'), 'profit uses the offer price');
+reset role;
+
+\echo '== DELETE TEST DATA =='
+set role authenticated;
+select pg_temp.as_user(1);
+select pg_temp.fails($$select private.delete_test_data('DELETE ALL TEST DATA')$$, 'not reachable from the app', '%permission denied%');
+reset role;
+select pg_temp.fails($$select private.delete_test_data('TYPE THE WORDS HERE')$$, 'placeholder words delete nothing', 'Nothing deleted%');
+select private.delete_test_data('DELETE ALL TEST DATA');
+select pg_temp.ok((select count(*) from sales) + (select count(*) from shifts) + (select count(*) from stock_movements) + (select count(*) from prepared_movements)
+  + (select count(*) from debtors) + (select count(*) from expenses) + (select count(*) from pay_runs) + (select count(*) from capital_entries)
+  + (select count(*) from audit_log) + (select count(*) from issue_batches) = 0, 'activity cleared');
+select pg_temp.ok((select count(*) from menu_items) = 25 and (select count(*) from recipes) = 21 and (select count(*) from materials) = 53
+  and (select count(*) from staff) = 2 and (select count(*) from profiles) = 6, 'setup kept: menu, recipes, materials, staff, logins');
+select pg_temp.ok((select sum(stock_qty) from materials) = 0 and (select sum(ready_qty) from recipes) = 0, 'stock and kitchen balances back to zero');
+select pg_temp.ok((select price from menu_items where name = 'Jollof Rice') = 1200, 'prices kept');
+set role authenticated;
+select pg_temp.as_user(3);
+select open_shift(0) ->> 'opening_float';
+reset role;
+update public.settings set sell_only_prepared = false;
+set role authenticated;
+select pg_temp.as_user(3);
+select pg_temp.ok((create_sale(pg_temp.cart('Sachet Water', 1), 'cash', 50)->>'receipt_no')::int = 1, 'receipts start again at MW-000001');
+reset role;
+select 'ALL KITCHEN AND CREDIT CHECKS PASSED' as result;

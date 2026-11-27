@@ -4,7 +4,7 @@ import { POWERED_BY, SUPPORT_LINE } from '@/lib/brand'
 import { dateTime, naira, receiptNo } from '@/lib/format'
 import type { SaleReceipt, Settings } from '@/lib/types'
 
-const METHOD = { cash: 'Cash', transfer: 'Bank transfer', pos: 'POS' } as const
+const METHOD = { cash: 'Cash', transfer: 'Bank transfer', pos: 'POS', credit: 'Credit (to pay later)' } as const
 
 /** A receipt sized for 80mm thermal paper (72mm printable width). Black on white only. */
 export default function Receipt({ sale, settings }: { sale: SaleReceipt; settings: Pick<Settings, 'business_name' | 'address' | 'phone' | 'receipt_footer'> }) {
@@ -25,8 +25,11 @@ export default function Receipt({ sale, settings }: { sale: SaleReceipt; setting
         <div key={i} style={{ marginBottom: '3px' }}>
           <div style={{ fontWeight: 700 }}>{l.name}</div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>{l.quantity} x {naira(l.unit_price)}</span><span>{naira(l.line_total)}</span>
+            <span>{l.quantity} x {naira(l.unit_price)}</span><span>{naira(Number(l.line_total) + Number(l.discount ?? 0))}</span>
           </div>
+          {Number(l.discount ?? 0) > 0 ? (
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>  Offer</span><span>-{naira(l.discount)}</span></div>
+          ) : null}
         </div>
       ))}
       <div style={line} />
@@ -36,6 +39,14 @@ export default function Receipt({ sale, settings }: { sale: SaleReceipt; setting
         <>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Cash received</span><span>{naira(sale.amount_tendered)}</span></div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Change</span><span>{naira(sale.change_due)}</span></div>
+        </>
+      ) : null}
+      {sale.payment_method === 'credit' ? (
+        <>
+          {sale.debtor ? <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Customer</span><span>{sale.debtor}</span></div> : null}
+          {sale.debtor_balance != null ? <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}><span>Now owes</span><span>{naira(sale.debtor_balance)}</span></div> : null}
+          <div style={{ marginTop: '14px' }}>Customer signature</div>
+          <div style={{ borderBottom: '1px solid #000', height: '18px' }} />
         </>
       ) : null}
       {sale.status === 'void' ? <div style={{ textAlign: 'center', fontWeight: 800, marginTop: '6px' }}>*** VOID ***</div> : null}
@@ -59,6 +70,7 @@ export function receiptText(sale: SaleReceipt, s: Pick<Settings, 'business_name'
     ...sale.lines.map((l) => `${l.quantity} x ${l.name}  ${naira(l.line_total)}`),
     '',
     `TOTAL ${naira(sale.total)} (${METHOD[sale.payment_method]})`,
+    ...(sale.payment_method === 'credit' && sale.debtor ? [`Customer: ${sale.debtor}`, ...(sale.debtor_balance != null ? [`Now owes: ${naira(sale.debtor_balance)}`] : [])] : []),
     s.receipt_footer,
     '',
     POWERED_BY,

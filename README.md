@@ -187,20 +187,21 @@ Open your Vercel address (C4) in the browser and sign in with the email and pass
 
 **You should see:** the Muster Wraps dashboard.
 
-### D4. Create the other four logins inside the app
+### D4. Create the other logins inside the app
 
 1. Tap **More**, then **User Accounts**, then **+ Add**.
 2. Fill in the name, an email, a password of at least 10 characters, and the role. The email is only a username; nothing is sent to it.
 3. Tap **Create account**.
 
-Do this four times:
+Do this for each person:
 
 | Role to choose | For |
 | --- | --- |
 | Admin | Mrs Jessica Yahaya |
 | Cashier | The person recording sales |
 | Storekeeper | The person managing the store |
-| Data Entry | The person entering menu, prices and expenses |
+| Data Entry | The person entering menu, prices and expenses (can also do store and kitchen tasks) |
+| Kitchen | Each cook who records the food prepared and confirms what the store issues |
 
 Write down each email and password and hand them over privately.
 
@@ -215,7 +216,9 @@ Use the Vercel address on a phone or the laptop. Sign in as each account, in thi
 | Admin | More > Opening Balances and Capital. Enter cash at hand, bank balance, equipment and opening stock |
 | Data Entry | Entry > Raw Material Prices. Correct any price marked "Estimate" |
 | Storekeeper | Receive some goods, then Issue to Kitchen |
-| Cashier | Open Shift (count the cash in the till), tap menu items, complete a sale, look at the receipt, then Close Shift |
+| Kitchen | From Store: tap **All received** on the issue. Food Ready: tap **+ Cooked** on two or three items and enter how many |
+| Data Entry | Debtors: add one test customer with a small credit limit |
+| Cashier | Open Shift (count the cash in the till), tap menu items (see how many are left), complete a sale, sell one item on Credit to the test customer, then Close Shift |
 | Admin | Look at the Dashboard and Reports |
 
 This walk-through is the first real test of the app against Supabase. If anything fails, note the screen you
@@ -258,8 +261,25 @@ A **new** Supabase project set up from the latest `01_schema.sql` already includ
 | --- | --- | --- |
 | 16 Nov 2026 | `04_update_shift_opening.sql` | Cashiers open a shift by counting the float; handover check between cashiers; admin can close a forgotten shift; "Powered by Business Labs" support line |
 | 17 Nov 2026 | `05_update_safe_retries.sql` | Safe retries: a sale, delivery, issue, shift, expense, advance or capital entry is never recorded twice when a reply is lost and the user taps again |
+| 27 Nov 2026 | `06_update_kitchen_credit.sql` | Kitchen role; food prepared and counted down at the till; the till can be limited to what the kitchen prepared and drinks in stock; kitchen confirms store issues; multi-buy offers (2 for ₦500); credit sales to approved debtors with limits; debtors book with repayments, days running and days to clear; Kitchen and Stock Report; command to delete test data |
 
-Run the update scripts **in order** (04 before 05). If you ever run 04 again, run 05 again straight after it.
+Run the update scripts **in order** (04, then 05, then 06). If you ever run 04 again, run 05 and 06 again straight after it.
+
+**After installing 06:** the till limit starts **off**, so selling carries on as before. Once the kitchen has entered
+the day's food on the **Food Ready** screen, the admin switches it on in **Data Entry > Business Info > Kitchen and
+till**. Set the beef offer in **Data Entry > Menu and Prices > Beef**: price 300, offer 2 for 500.
+
+### F3b. Deleting test data before the restaurant goes live
+
+When testing is finished and you want to start clean, without losing the menu, recipes, prices, logins or staff:
+
+1. Open the file `supabase/90_delete_test_data.sql` in the zip and read the top. It lists exactly what is kept and what is deleted.
+2. In Supabase open **SQL Editor**, click **+**, and paste the whole file.
+3. On the last line replace `TYPE THE WORDS HERE` with `DELETE ALL TEST DATA` (capitals, keep the quotes).
+4. Click **Run**. **You should see:** "Test data deleted. The next receipt will be MW-000001."
+
+This cannot be undone. If the words are not exactly right, nothing is deleted. Then enter the real opening stock
+and opening balances (More > Opening Balances and Capital) before the first real sale.
 
 ### F4. Keeping the data safe
 
@@ -276,7 +296,9 @@ Run the update scripts **in order** (04 before 05). If you ever run 04 again, ru
 | Red error when running `01_schema.sql` | The file was not copied whole, or was run twice | Delete the Supabase project and redo Part A |
 | Cashier sees "Open your shift first" | The shift has not been opened today | Tap **Shift**, count the till, tap **Open Shift** |
 | After an update, opening a shift fails with "function ... does not exist" | The database script for the update was not run | Run the `04_` script in the Supabase SQL Editor (F3, step 1) |
-| After an update, selling or saving fails with "function ... does not exist" or "could not find the function" | Update 2 was not run | Run `05_update_safe_retries.sql` in the Supabase SQL Editor |
+| After an update, selling or saving fails with "function ... does not exist" or "could not find the function" | An update script was not run | Run `05_update_safe_retries.sql` then `06_update_kitchen_credit.sql` in the Supabase SQL Editor |
+| Cashier sees "Not enough ... ready" or an item shows **Finished** | The kitchen has not recorded that food, or it is sold out | Kitchen: Food Ready > **+ Cooked**. If the kitchen does not count an item (for example eba made on request), tick **Made to order** on its recipe |
+| Credit sale refused: "can only take ... more on credit" | The customer has reached their limit | Take payment another way, or the admin raises the limit under Debtors > Edit |
 | GitHub shows only one folder named `muster-wraps-app` | The folder was dragged instead of its contents | In Vercel, during C2, click **Edit** next to **Root Directory** and choose `muster-wraps-app`. Or delete the repository and redo Part B |
 | Vercel says "No Next.js version detected" or the build fails | Same cause as the row above | Same fix |
 | The login page says the app is not connected | The three keys are missing or misspelled in Vercel | Vercel > your project > Settings > Environment Variables. Correct them, then Deployments > three dots > Redeploy |
@@ -295,7 +317,7 @@ Nothing in this section is needed to install or use the app.
 
 **Stack:** Next.js 15 (App Router), TypeScript, Tailwind CSS 4, Supabase (Postgres and Auth).
 
-**Roles:** Super Admin, Admin, Cashier, Storekeeper, Data Entry (which can also do every storekeeper task).
+**Roles:** Super Admin, Admin, Cashier, Storekeeper, Data Entry (which can also do every storekeeper and kitchen task), Kitchen.
 All but the Cashier are signed out after 15 minutes idle.
 
 | Area | Where |
@@ -305,6 +327,8 @@ All but the Cashier are signed out after 15 minutes idle.
 | First Super Admin (step D2) | `supabase/03_first_admin.sql` |
 | Update 1: shift opening and handover, for databases set up before 16 Nov 2026 | `supabase/04_update_shift_opening.sql` (frozen as shipped) |
 | Update 2: safe retries, for databases set up before 17 Nov 2026 | `supabase/05_update_safe_retries.sql` (generated from `01_schema.sql`) |
+| Update 3: kitchen, availability, offers, credit and debtors, for databases set up before 27 Nov 2026 | `supabase/06_update_kitchen_credit.sql` (generated from `01_schema.sql`) |
+| Delete test data, keep setup | `supabase/90_delete_test_data.sql` calls `private.delete_test_data()`, which the app cannot reach |
 | Safe-retry references in the app | `src/lib/ref.ts` |
 | Support line text and number | `src/lib/brand.ts` |
 | Database checks used in development | `supabase/tests/` (plain Postgres only, never on Supabase) |
@@ -319,7 +343,7 @@ All but the Cashier are signed out after 15 minutes idle.
 ```bash
 npm install
 npm run setup          # asks for the three Supabase values and writes .env.local
-npm run create-users   # optional: creates the five logins from the Terminal
+npm run create-users   # optional: creates the six logins from the Terminal
 npm run dev            # http://localhost:3000
 ```
 
@@ -333,7 +357,9 @@ pg_dump "CONNECTION-STRING" --schema=public --no-owner -Fc -f muster-backup-$(da
 **Key rules, all enforced in the database**
 
 - Cost per unit = (ingredients at current prices + gas + fixed lines + sub-recipes) divided by batch yield.
-- Sales are created only by `create_sale`, which reads prices from the database, stores the unit cost at the time of sale and takes resale items out of stock.
+- Sales are created only by `create_sale`, which reads prices and offers from the database, stores the unit cost at the time of sale, counts down the kitchen's prepared portions and resale stock, and (when the till limit is on) refuses to sell more than is available. A credit sale needs an active debtor and never takes them past their limit.
+- Prepared food is a count of portions per recipe (`prepared_movements`). Its ingredients were already costed when the store issued them, so it is not valued again. Older portions are found first in, first out against the recipe's "keeps for" days.
+- Debtor balances are always worked out from credit sales minus repayments. Repayments clear the oldest credit first, which gives days running and days to clear. Cash repayments taken during a shift are added to that shift's expected cash. Credit sales count as sales on the income statement and as debtors on the statement of financial position.
 - Stock changes only through `receive_stock`, `issue_stock` and `count_stock`, valued at weighted average cost.
 - Statements are calculated from the source records. Recipe costs are a pricing guide and never enter the accounts.
 - The audit log is written by triggers.
@@ -348,12 +374,13 @@ pg_dump "CONNECTION-STRING" --schema=public --no-owner -Fc -f muster-backup-$(da
 | Idempotency: repeated decisions | Approving a void, a void request or a pay run a second time raised an error | Fixed: a repeat is accepted quietly and changes nothing |
 | Idempotency: setup scripts | `01_schema.sql` could stop half-way and leave a broken database | Fixed: it now runs as one transaction. `02` was already one transaction. `03`, `04` and `05` are safe to run twice |
 | Remaining, low | Retrying a new menu item, material, recipe or staff record after a lost reply shows "That name already exists" (the first save did work); a retried recipe line can appear twice and is removed with its ✕ | Accepted |
+| Update 3 (27 Nov 2026) | Kitchen role sees no prices or costs; ready portions and debtor balances cannot be typed in, only changed by guarded functions; credit limit checked inside the sale with the debtor row locked; recording food, write-offs, repayments and new debtors use the same safe-retry references; the kitchen cannot confirm an issue it made itself; the delete-test-data function is in the private schema, unreachable from the app, and needs an exact phrase | Tested |
 | Remaining, low | Text fields refuse `<` and `>` in the browser only. This is extra; the real protection is React's escaping. Any future export (CSV, email) must escape text too | Accepted |
 
-**Tested:** the database on PostgreSQL 16 as each of the five roles; a clean install and production build
+**Tested:** the database on PostgreSQL 16 as each of the six roles (85 checks), on a fresh install and on an old install upgraded with 04, 05 and 06 (06 run twice); a clean install and production build
 from the zip; every screen opened in Chrome at phone and desktop size against recorded data.
 **Not yet tested:** the app against a live Supabase project, and the click-by-click steps on the Supabase,
 GitHub and Vercel websites. Part E is that test.
 
 **Not built yet:** two-step login for admins; scheduled automatic backups; offline queueing of sales;
-customer or supplier credit; PAYE and pension; depreciation of equipment.
+supplier credit; writing off a bad debt; PAYE and pension; depreciation of equipment.

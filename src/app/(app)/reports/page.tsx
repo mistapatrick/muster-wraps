@@ -9,9 +9,9 @@ import { Button, Card, Field, Input, Loaded, PageTitle, PrintArea, q, Row, Segme
 type Tab = 'income' | 'cash' | 'position'
 interface Income { sales: number; cost_of_sales: number; gross_profit: number; expenses: { category: string; amount: number }[]; expenses_total: number; salaries: number; wastage: number; total_operating: number; net_profit: number }
 interface Cash { opening: number; lines: Record<string, number>; net_change: number; closing: number; closing_cash: number; closing_bank: number }
-interface Position { cash: number; bank: number; inventory: number; prepaid: number; staff_advances: number; equipment: number; total_assets: number; accrued_expenses: number; total_liabilities: number; owner_capital: number; retained_profit: number; total_equity: number; difference: number }
+interface Position { cash: number; bank: number; inventory: number; debtors: number; customer_credit: number; prepaid: number; staff_advances: number; equipment: number; total_assets: number; accrued_expenses: number; total_liabilities: number; owner_capital: number; retained_profit: number; total_equity: number; difference: number }
 
-const CASH_LABEL: Record<string, string> = { sales_cash: 'Cash sales', sales_transfer: 'Transfer sales', sales_pos: 'POS sales', owner_in: 'Money put in by owner', stock_purchases: 'Stock purchases', expenses: 'Expenses paid', salaries: 'Salaries and advances', equipment: 'Equipment bought', owner_out: 'Money taken out by owner' }
+const CASH_LABEL: Record<string, string> = { sales_cash: 'Cash sales', sales_transfer: 'Transfer sales', sales_pos: 'POS sales', debt_repayments: 'Debtors paying what they owe', owner_in: 'Money put in by owner', stock_purchases: 'Stock purchases', expenses: 'Expenses paid', salaries: 'Salaries and advances', equipment: 'Equipment bought', owner_out: 'Money taken out by owner' }
 const CASH_ORDER = Object.keys(CASH_LABEL)
 
 export default function ReportsPage() {
@@ -40,7 +40,7 @@ export default function ReportsPage() {
     <>
       {data?.income && tab === 'income' ? (() => { const i = data.income; return (
         <>
-          <Row label="Sales" value={naira(i.sales, true)} bold />
+          <Row label="Sales (including credit sales)" value={naira(i.sales, true)} bold />
           <Row label="Less: cost of sales" value={naira(-i.cost_of_sales, true)} />
           <Row label="Gross profit" value={naira(i.gross_profit, true)} bold tone={i.gross_profit >= 0 ? 'good' : 'bad'} />
           <p className="pt-3 text-sm font-bold">Operating expenses</p>
@@ -68,12 +68,14 @@ export default function ReportsPage() {
           <Row label="Cash at hand" value={naira(p.cash, true)} indent />
           <Row label="Bank" value={naira(p.bank, true)} indent />
           <Row label="Stock (inventory)" value={naira(p.inventory, true)} indent />
+          <Row label="Debtors (customers owe us)" value={naira(p.debtors, true)} indent />
           <Row label="Prepaid expenses" value={naira(p.prepaid, true)} indent />
           <Row label="Staff advances" value={naira(p.staff_advances, true)} indent />
           <Row label="Equipment (at cost)" value={naira(p.equipment, true)} indent />
           <Row label="Total assets" value={naira(p.total_assets, true)} bold />
           <p className="pt-3 text-sm font-bold">Liabilities</p>
           <Row label="Expenses owed" value={naira(p.accrued_expenses, true)} indent />
+          {Number(p.customer_credit) ? <Row label="Customers paid in advance" value={naira(p.customer_credit, true)} indent /> : null}
           <Row label="Total liabilities" value={naira(p.total_liabilities, true)} bold />
           <p className="pt-3 text-sm font-bold">Owner&apos;s equity</p>
           <Row label="Owner's capital" value={naira(p.owner_capital, true)} indent />
@@ -104,7 +106,7 @@ export default function ReportsPage() {
           <p className="mb-2 text-sm text-neutral-600">{period}</p>
           {body}
         </Card>
-        {tab === 'position' ? <p className="mt-2 text-xs text-neutral-500">Equipment is shown at cost, without depreciation. Stock is valued at weighted average cost.</p> : null}
+        {tab === 'position' ? <p className="mt-2 text-xs text-neutral-500">Equipment is shown at cost, without depreciation. Stock is valued at weighted average cost. Debtors are credit sales not yet paid.</p> : null}
       </Loaded>
       <PrintArea page="a4">
         <div style={{ fontFamily: 'Arial, sans-serif', color: '#000' }}>

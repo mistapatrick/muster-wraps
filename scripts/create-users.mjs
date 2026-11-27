@@ -1,4 +1,4 @@
-// Creates the five Muster Wraps logins. Asks for a name and email for each, then prints a one-time password.
+// Creates the six Muster Wraps logins. Asks for a name and email for each, then prints a one-time password.
 // Run with:  npm run create-users
 import { randomBytes } from 'node:crypto'
 import { createClient } from '@supabase/supabase-js'
@@ -20,8 +20,9 @@ const ROLES = [
   ['cashier', 'Cashier', 'Cashier'],
   ['storekeeper', 'Storekeeper', 'Storekeeper'],
   ['data_entry', 'Data Entry', 'Data Entry'],
+  ['kitchen', 'Kitchen (cook)', 'Cook'],
 ]
-console.log('\nMuster Wraps: create the five logins\n')
+console.log('\nMuster Wraps: create the six logins\n')
 console.log('For each account type a name and an email address. The email is only a username for signing in;')
 console.log('no message is sent to it. Press Enter on the email to skip an account.\n')
 

@@ -1,17 +1,18 @@
-export type Role = 'super_admin' | 'admin' | 'cashier' | 'storekeeper' | 'data_entry'
-export type PayMethod = 'cash' | 'transfer' | 'pos'
+export type Role = 'super_admin' | 'admin' | 'cashier' | 'storekeeper' | 'data_entry' | 'kitchen'
+export type PayMethod = 'cash' | 'transfer' | 'pos' | 'credit'
 export type Account = 'cash' | 'bank'
 
 export interface Profile { id: string; full_name: string; role: Role; active: boolean }
 
 export interface Settings {
   business_name: string; address: string; phone: string; receipt_footer: string
-  gas_price_per_kg: number; target_markup_pct: number
+  gas_price_per_kg: number; target_markup_pct: number; sell_only_prepared: boolean
 }
 
 export interface MenuItem {
   id: string; name: string; category: string; price: number
   counts_as_meal: boolean; active: boolean; sort_order: number
+  deal_qty: number | null; deal_price: number | null
 }
 export interface MenuCost extends MenuItem {
   unit_cost: number; profit: number; markup_pct: number | null; margin_pct: number | null
@@ -34,12 +35,44 @@ export interface RecipeLineCost {
   quantity: number; unit: string; line_cost: number
 }
 
-export interface SaleLine { name: string; quantity: number; unit_price: number; line_total: number }
+export interface SaleLine { name: string; quantity: number; unit_price: number; line_total: number; discount?: number }
 export interface SaleReceipt {
   id: string; receipt_no: number; total: number; payment_method: PayMethod
   amount_tendered: number; change_due: number; created_at: string; cashier?: string
   status?: 'completed' | 'void_requested' | 'void'; void_reason?: string
+  debtor?: string | null; debtor_balance?: number | null
   lines: SaleLine[]
+}
+
+/** Food portions the kitchen has ready, from prepared_balances() */
+export interface Prepared {
+  id: string; name: string; yield_unit: string; keeps_days: number; ready_qty: number
+  produced_today: number; sold_today: number; wasted_today: number; old_qty: number; on_menu: boolean
+  last_cooked: string | null
+}
+export interface IssueBatch {
+  id: string; issued_at: string; issued_by: string | null; note: string
+  status: 'pending' | 'confirmed' | 'disputed'; decided_by: string | null; decided_at: string | null
+  kitchen_note: string; mine: boolean
+  lines: { name: string; quantity: number; base_unit: string }[]
+}
+export interface Availability { enforced: boolean; items: Record<string, number> }
+
+export interface Debtor {
+  id: string; name: string; phone: string; credit_limit: number; note: string; active: boolean
+  balance: number; available: number; oldest_unpaid: string | null; days_running: number; last_paid: string | null
+}
+export interface DebtorSale {
+  sale_id: string; receipt_no: number; sold_at: string; total: number; outstanding: number
+  cleared_at: string | null; days_running: number | null; days_to_clear: number | null
+}
+export interface Repayment {
+  id: string; amount: number; method: PayMethod; paid_at: string; note: string; received_by: string | null; shift_open: boolean
+}
+export interface DebtorLedger {
+  debtor: Debtor; sales: DebtorSale[]; repayments: Repayment[]
+  stats: { total_credit: number; total_paid: number; cleared_count: number; avg_days_to_clear: number | null
+    longest_days_to_clear: number | null; open_count: number; longest_running: number | null }
 }
 
 export interface Expense {
