@@ -130,7 +130,6 @@ export default function RecipesPage() {
             <Field label="Keeps for (days)" hint="How long cooked food stays good to sell. 1 = today only, 2 = today and tomorrow. Egusi soup: 4. The kitchen is warned about older portions.">
               <NumberInput inputMode="numeric" value={form.keeps_days} onChange={(e) => set({ keeps_days: e.target.value.replace(/\D/g, '') })} />
             </Field>
-            <Toggle label="Made to order (the kitchen does not count it, the till never runs out)" checked={form.made_to_order} onChange={(v) => set({ made_to_order: v })} />
             {form.id ? (
               <>
                 <div>

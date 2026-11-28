@@ -12,7 +12,7 @@ const WHAT: Record<Kind, string> = { menu: 'menu item', recipe: 'recipe', materi
  * Deletes a menu item, recipe or raw material. If it has history (sales, stock or kitchen records),
  * the database hides it instead so past receipts and reports stay correct, and says so.
  */
-export default function DeleteButton({ kind, id, name, onDone }: { kind: Kind; id: string; name: string; onDone: () => void }) {
+export default function DeleteButton({ kind, id, name, onDone, size = 'lg' }: { kind: Kind; id: string; name: string; onDone: () => void; size?: 'sm' | 'lg' }) {
   const toast = useToast()
   const [busy, setBusy] = useState(false)
   async function go() {
@@ -24,5 +24,5 @@ export default function DeleteButton({ kind, id, name, onDone }: { kind: Kind; i
       onDone()
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
   }
-  return <Button variant="danger" size="lg" busy={busy} onClick={go}>Delete</Button>
+  return <Button variant="danger" size={size} busy={busy} onClick={go}>Delete</Button>
 }

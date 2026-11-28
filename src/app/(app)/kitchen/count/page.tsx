@@ -14,7 +14,7 @@ export default function KitchenCountPage() {
   const { data, loading, error, reload } = useLoad(() => q<Prepared[]>(supabase().rpc('prepared_balances')))
   const [counts, setCounts] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
-  const items = (data ?? []).filter((p) => p.on_menu || Number(p.ready_qty) !== 0)
+  const items = (data ?? []).filter((p) => p.on_menu || p.kind === 'resale' || Number(p.ready_qty) !== 0)
   const entered = items.filter((p) => (counts[p.id] ?? '') !== '')
 
   async function save() {
@@ -39,7 +39,7 @@ export default function KitchenCountPage() {
     <>
       <KitchenTabs />
       <div className="max-w-xl">
-        <PageTitle title="End of Day Count" hint="Count the food that is still good to sell tomorrow. Leave a box empty to skip it. Food you throw away goes under Spoiled on the Food Ready screen first." />
+        <PageTitle title="End of Day Count" hint="Count the food still good to sell tomorrow and the drinks still with the cashier. Leave a box empty to skip it. Anything thrown away goes under Spoiled first." />
         <Loaded loading={loading} error={error} reload={reload}>
           {items.length ? (
             <div className="space-y-2">
@@ -50,7 +50,7 @@ export default function KitchenCountPage() {
                   <Card key={p.id} className="flex items-center gap-3">
                     <div className="min-w-0 flex-1">
                       <p className="font-semibold leading-tight">{p.name}</p>
-                      <p className="tabular text-xs text-neutral-600">App says {num(Math.max(Number(p.ready_qty), 0))} {p.yield_unit}</p>
+                      <p className="tabular text-xs text-neutral-600">App says {num(Number(p.ready_qty))} {p.yield_unit}</p>
                       {diff != null && diff !== 0 ? <p className={`tabular text-xs font-semibold ${diff < 0 ? 'text-wrap' : 'text-ring'}`}>{diff < 0 ? 'Missing' : 'Extra'} {num(Math.abs(diff))}</p> : null}
                     </div>
                     <NumberInput className="w-28 text-right" value={v} placeholder="Count" aria-label={`Count of ${p.name}`}

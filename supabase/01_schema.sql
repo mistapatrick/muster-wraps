@@ -76,7 +76,7 @@ create table public.settings (
   receipt_footer text not null default 'Thank you for your patronage!' check (char_length(receipt_footer) <= 160),
   gas_price_per_kg numeric(12,2) not null default 1178 check (gas_price_per_kg >= 0),
   target_markup_pct numeric(6,2) not null default 35 check (target_markup_pct between 0 and 1000),
-  -- When on, the till cannot sell more food than the kitchen has recorded, or more drinks than are in stock.
+  -- No longer used: since 27 Nov 2026 the till always sells only what the kitchen has handed over.
   sell_only_prepared boolean not null default true
 );
 insert into public.settings (id) values (1);
@@ -136,6 +136,7 @@ create table public.materials (
   active boolean not null default true,
   stock_qty numeric(14,3) not null default 0,
   avg_cost numeric(14,6) not null default 0,
+  ready_qty numeric(14,3) not null default 0 check (ready_qty >= 0),  -- drinks handed to the cashier; changed only by kitchen and sales functions
   created_at timestamptz not null default now()
 );
 
@@ -173,9 +174,9 @@ create table public.recipes (
   yield_unit text not null default 'Plate' check (char_length(yield_unit) <= 30),
   quantities_estimated boolean not null default false,
   keeps_days int not null default 2 check (keeps_days between 1 and 30),   -- days cooked food stays good to sell
-  made_to_order boolean not null default false,                            -- not counted by the kitchen
+  made_to_order boolean not null default false,                            -- no longer used: every item is counted
   active boolean not null default true,                                      -- false = deleted but kept for its history
-  ready_qty numeric(14,3) not null default 0,                               -- portions ready; changed only by the kitchen and sales functions
+  ready_qty numeric(14,3) not null default 0 check (ready_qty >= 0),        -- portions ready; changed only by the kitchen and sales functions
   created_at timestamptz not null default now()
 );
 
@@ -474,7 +475,8 @@ create view public.stock_history as
 -- so this is a count of portions, not money.
 create table public.prepared_movements (
   id bigint generated always as identity primary key,
-  recipe_id uuid not null references public.recipes(id) on delete restrict,
+  recipe_id uuid references public.recipes(id) on delete restrict,
+  material_id uuid references public.materials(id) on delete restrict,   -- a drink handed to the cashier
   type public.prepared_move not null,
   quantity numeric(14,3) not null,           -- portions, signed
   note text not null default '' check (char_length(note) <= 200),
@@ -482,7 +484,9 @@ create table public.prepared_movements (
   created_by uuid default auth.uid(),
   created_at timestamptz not null default now()
 );
+alter table public.prepared_movements add constraint prepared_movements_one_item check (num_nonnulls(recipe_id, material_id) = 1);
 create index on public.prepared_movements (recipe_id, created_at);
+create index on public.prepared_movements (material_id, created_at) where material_id is not null;
 create index on public.prepared_movements (sale_id) where sale_id is not null;
 
 -- Store issues the kitchen still has to confirm, plus recent ones
@@ -526,90 +530,147 @@ begin
    where id = p_batch;
 end $$;
 
+-- One counter item: cooked food (a recipe) or a drink handed over for resale (a resale material).
+create function private.counter_item(p_id uuid, out kind text, out name text, out unit text, out ready numeric)
+language sql stable security definer set search_path = public as $$
+  select 'food', r.name, r.yield_unit, r.ready_qty from public.recipes r where r.id = p_id
+  union all
+  select 'resale', m.name, m.base_unit, m.ready_qty from public.materials m where m.id = p_id and m.kind = 'resale'
+  limit 1
+$$;
+
+-- Adds to (or takes from) the counter balance and logs it. Refuses anything that would go below zero.
+create function private.counter_move(p_id uuid, p_type public.prepared_move, p_qty numeric, p_note text, p_sale uuid default null)
+returns numeric language plpgsql security definer set search_path = public as $$
+declare v_ready numeric; v_name text;
+begin
+  update public.recipes set ready_qty = ready_qty + p_qty where id = p_id and ready_qty + p_qty >= 0
+  returning ready_qty, name into v_ready, v_name;
+  if found then
+    insert into public.prepared_movements (recipe_id, type, quantity, note, sale_id) values (p_id, p_type, p_qty, left(coalesce(p_note, ''), 200), p_sale);
+    return v_ready;
+  end if;
+  update public.materials set ready_qty = ready_qty + p_qty where id = p_id and kind = 'resale' and ready_qty + p_qty >= 0
+  returning ready_qty, name into v_ready, v_name;
+  if found then
+    insert into public.prepared_movements (material_id, type, quantity, note, sale_id) values (p_id, p_type, p_qty, left(coalesce(p_note, ''), 200), p_sale);
+    return v_ready;
+  end if;
+  select c.name, c.ready into v_name, v_ready from private.counter_item(p_id) c;
+  if v_name is null then raise exception 'Item not found'; end if;
+  raise exception 'Not enough % ready: % left.', v_name, private.qty_text(floor(greatest(v_ready, 0)));
+end $$;
+
 create function public.record_production(p_recipe uuid, p_qty numeric, p_note text default '', p_ref uuid default null)
 returns numeric language plpgsql security definer set search_path = public as $$
-declare v_prev jsonb; v_ready numeric; r public.recipes;
+declare v_prev jsonb; v_ready numeric;
 begin
   if not public.is_kitchen() then raise exception 'Not allowed'; end if;
   v_prev := private.claim_request(p_ref, 'record_production');
   if v_prev is not null then return (v_prev->>'ready')::numeric; end if;
-  if p_qty is null or p_qty <= 0 or p_qty > 100000 then raise exception 'Enter how many you prepared (above zero)'; end if;
-  select * into r from public.recipes where id = p_recipe for update;
-  if not found then raise exception 'Item not found'; end if;
-  if r.made_to_order then raise exception '% is made to order and is not counted', r.name; end if;
-  update public.recipes set ready_qty = ready_qty + round(p_qty, 3) where id = p_recipe returning ready_qty into v_ready;
-  insert into public.prepared_movements (recipe_id, type, quantity, note)
-  values (p_recipe, 'produce', round(p_qty, 3), left(trim(coalesce(p_note, '')), 200));
+  if p_qty is null or p_qty <= 0 or p_qty > 100000 then raise exception 'Enter how many (above zero)'; end if;
+  v_ready := private.counter_move(p_recipe, 'produce', round(p_qty, 3), trim(coalesce(p_note, '')));
   perform private.remember_request(p_ref, jsonb_build_object('ready', v_ready));
   return v_ready;
 end $$;
 
--- Food that spoiled, was dropped, or was given out (staff meal, tasting). A reason is required.
+-- Food or drinks that spoiled, broke, or were given out. A reason is required.
 create function public.write_off_prepared(p_recipe uuid, p_qty numeric, p_reason text, p_ref uuid default null)
 returns numeric language plpgsql security definer set search_path = public as $$
-declare v_prev jsonb; v_ready numeric; r public.recipes;
+declare v_prev jsonb; v_ready numeric;
 begin
   if not public.is_kitchen() then raise exception 'Not allowed'; end if;
   v_prev := private.claim_request(p_ref, 'write_off_prepared');
   if v_prev is not null then return (v_prev->>'ready')::numeric; end if;
   if char_length(trim(coalesce(p_reason, ''))) < 3 then raise exception 'Give a reason, for example: spoiled, staff meal'; end if;
   if p_qty is null or p_qty <= 0 then raise exception 'Enter a quantity above zero'; end if;
-  select * into r from public.recipes where id = p_recipe for update;
-  if not found then raise exception 'Item not found'; end if;
-  if p_qty > r.ready_qty then
-    raise exception 'Only % % of % ready', private.qty_text(greatest(r.ready_qty, 0)), r.yield_unit, r.name;
-  end if;
-  update public.recipes set ready_qty = ready_qty - round(p_qty, 3) where id = p_recipe returning ready_qty into v_ready;
-  insert into public.prepared_movements (recipe_id, type, quantity, note)
-  values (p_recipe, 'write_off', -round(p_qty, 3), left(trim(p_reason), 200));
+  v_ready := private.counter_move(p_recipe, 'write_off', -round(p_qty, 3), trim(p_reason));
   perform private.remember_request(p_ref, jsonb_build_object('ready', v_ready));
   return v_ready;
 end $$;
 
--- End-of-day count: sets the balance to what is really left. A repeat changes nothing.
+-- Count: sets the balance to what is really there (zero resets it). A repeat changes nothing.
 create function public.count_prepared(p_recipe uuid, p_counted numeric, p_note text default '')
 returns numeric language plpgsql security definer set search_path = public as $$
-declare r public.recipes; v_diff numeric;
+declare v_now numeric; v_diff numeric;
 begin
   if not public.is_kitchen() then raise exception 'Not allowed'; end if;
   if p_counted is null or p_counted < 0 or p_counted > 100000 then raise exception 'Enter a valid count'; end if;
-  select * into r from public.recipes where id = p_recipe for update;
-  if not found then raise exception 'Item not found'; end if;
-  v_diff := round(p_counted - r.ready_qty, 3);
+  perform 1 from public.recipes where id = p_recipe for update;
+  perform 1 from public.materials where id = p_recipe for update;
+  select ready into v_now from private.counter_item(p_recipe);
+  if v_now is null then raise exception 'Item not found'; end if;
+  v_diff := round(p_counted - v_now, 3);
   if v_diff = 0 then return 0; end if;
-  insert into public.prepared_movements (recipe_id, type, quantity, note)
-  values (p_recipe, 'count', v_diff, left(trim(coalesce(p_note, '')), 200));
-  update public.recipes set ready_qty = round(p_counted, 3) where id = p_recipe;
+  perform private.counter_move(p_recipe, 'count', v_diff, trim(coalesce(p_note, '')));
   return v_diff;
+end $$;
+
+-- An entry typed by mistake: the admin, super admin or data entry removes it. Refused if the food has already been sold.
+create function public.undo_production(p_movement bigint)
+returns numeric language plpgsql security definer set search_path = public as $$
+declare mv public.prepared_movements; v_ready numeric; v_id uuid;
+begin
+  if not public.is_office() then raise exception 'Only the admin or data entry can remove an entry'; end if;
+  select * into mv from public.prepared_movements where id = p_movement and type = 'produce' for update;
+  if not found then return null; end if;   -- already removed
+  v_id := coalesce(mv.recipe_id, mv.material_id);
+  update public.recipes set ready_qty = ready_qty - mv.quantity where id = v_id and ready_qty >= mv.quantity returning ready_qty into v_ready;
+  if not found then
+    update public.materials set ready_qty = ready_qty - mv.quantity where id = v_id and ready_qty >= mv.quantity returning ready_qty into v_ready;
+  end if;
+  if not found then
+    raise exception 'Some of this has already been sold or written off, so it cannot be removed. Use Reset or Count instead.';
+  end if;
+  delete from public.prepared_movements where id = p_movement;
+  return v_ready;
+end $$;
+
+-- Recent entries the kitchen made today and yesterday, so a mistake can be found and removed
+create function public.recent_production(p_id uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_kitchen() then raise exception 'Not allowed'; end if;
+  return coalesce((select jsonb_agg(jsonb_build_object('id', pm.id, 'quantity', pm.quantity, 'note', pm.note,
+            'at', pm.created_at, 'by', p.full_name) order by pm.created_at desc)
+     from public.prepared_movements pm left join public.profiles p on p.id = pm.created_by
+    where coalesce(pm.recipe_id, pm.material_id) = p_id and pm.type = 'produce'
+      and pm.created_at >= ((private.today() - 1)::timestamp at time zone 'Africa/Lagos')), '[]'::jsonb);
 end $$;
 
 -- One row per counted recipe: what is ready, today's movement, and portions older than they keep.
 -- Older portions are worked out first in, first out: the newest cooking is assumed to be what is left.
 create function private.prepared_rows()
-returns table (id uuid, name text, yield_unit text, keeps_days int, ready_qty numeric, produced_today numeric,
+returns table (id uuid, name text, kind text, yield_unit text, keeps_days int, ready_qty numeric, produced_today numeric,
                sold_today numeric, wasted_today numeric, old_qty numeric, on_menu boolean, last_cooked timestamptz)
 language sql stable security definer set search_path = public as $$
-  select r.id, r.name, r.yield_unit, r.keeps_days, r.ready_qty,
+  with items as (
+    select r.id, r.name, 'food'::text as kind, r.yield_unit, r.keeps_days, r.ready_qty
+      from public.recipes r where r.active
+    union all
+    select m.id, m.name, 'resale', m.base_unit, 3650, m.ready_qty
+      from public.materials m where m.kind = 'resale' and m.active)
+  select i.id, i.name, i.kind, i.yield_unit, i.keeps_days, i.ready_qty,
          coalesce(t.produced, 0), coalesce(t.sold, 0), coalesce(t.wasted, 0),
-         greatest(0, r.ready_qty - coalesce(f.fresh, 0)),
+         greatest(0, i.ready_qty - coalesce(f.fresh, 0)),
          exists (select 1 from public.menu_item_components c join public.menu_items m on m.id = c.menu_item_id and m.active
-                  where c.recipe_id = r.id),
-         (select max(created_at) from public.prepared_movements pm where pm.recipe_id = r.id and pm.type = 'produce')
-    from public.recipes r
+                  where c.recipe_id = i.id or c.material_id = i.id),
+         (select max(created_at) from public.prepared_movements pm where coalesce(pm.recipe_id, pm.material_id) = i.id and pm.type = 'produce')
+    from items i
     left join lateral (
       select sum(quantity) filter (where type = 'produce') as produced,
              -sum(quantity) filter (where type in ('sale','void_return')) as sold,
              -sum(quantity) filter (where type = 'write_off') as wasted
         from public.prepared_movements pm
-       where pm.recipe_id = r.id and pm.created_at >= (private.today()::timestamp at time zone 'Africa/Lagos')) t on true
+       where coalesce(pm.recipe_id, pm.material_id) = i.id
+         and pm.created_at >= (private.today()::timestamp at time zone 'Africa/Lagos')) t on true
     left join lateral (
       select sum(quantity) as fresh from public.prepared_movements pm
-       where pm.recipe_id = r.id and pm.type = 'produce'
-         and pm.created_at >= ((private.today() - r.keeps_days + 1)::timestamp at time zone 'Africa/Lagos')) f on true
-   where not r.made_to_order and r.active
-     and (r.ready_qty <> 0 or t.produced is not null or t.sold is not null
-          or exists (select 1 from public.menu_item_components c join public.menu_items m on m.id = c.menu_item_id and m.active
-                      where c.recipe_id = r.id))
+       where coalesce(pm.recipe_id, pm.material_id) = i.id and pm.type = 'produce'
+         and pm.created_at >= ((private.today() - i.keeps_days + 1)::timestamp at time zone 'Africa/Lagos')) f on true
+   where i.ready_qty <> 0 or t.produced is not null or t.sold is not null
+      or exists (select 1 from public.menu_item_components c join public.menu_items m on m.id = c.menu_item_id and m.active
+                  where c.recipe_id = i.id or c.material_id = i.id)
 $$;
 
 create function public.prepared_balances() returns jsonb
@@ -619,22 +680,26 @@ begin
   return coalesce((select jsonb_agg(to_jsonb(p) order by p.on_menu desc, p.name) from private.prepared_rows() p), '[]'::jsonb);
 end $$;
 
--- How many of each menu item can still be sold: the smallest count over its food and drink parts.
--- Items with nothing counted (made to order, no parts) are left out, which means no limit.
+-- How many of each menu item can be sold: the smallest count over its food and drink parts.
+-- A menu item with no food or drink part linked cannot be counted, so it cannot be sold (listed as unlinked).
 create function public.menu_availability() returns jsonb
 language plpgsql stable security definer set search_path = public as $$
 begin
   if not (public.is_till() or public.is_kitchen()) then raise exception 'Not allowed'; end if;
   return jsonb_build_object(
-    'enforced', (select sell_only_prepared from public.settings where id = 1),
-    'items', coalesce((select jsonb_object_agg(x.id, x.available) from (
-        select m.id, min(floor(greatest(coalesce(r.ready_qty, mt.stock_qty), 0) / c.quantity))::int as available
-          from public.menu_items m
-          join public.menu_item_components c on c.menu_item_id = m.id
-          left join public.recipes r on r.id = c.recipe_id and not r.made_to_order
-          left join public.materials mt on mt.id = c.material_id and mt.kind = 'resale'
-         where m.active and (r.id is not null or mt.id is not null)
-         group by m.id) x), '{}'::jsonb));
+    'enforced', true,
+    'items', coalesce((select jsonb_object_agg(m.id, coalesce(x.available, 0)) from public.menu_items m
+        left join (
+          select c.menu_item_id, min(floor(greatest(coalesce(r.ready_qty, mt.ready_qty), 0) / c.quantity))::int as available
+            from public.menu_item_components c
+            left join public.recipes r on r.id = c.recipe_id
+            left join public.materials mt on mt.id = c.material_id and mt.kind = 'resale'
+           where r.id is not null or mt.id is not null
+           group by c.menu_item_id) x on x.menu_item_id = m.id
+       where m.active), '{}'::jsonb),
+    'unlinked', coalesce((select jsonb_agg(m.id) from public.menu_items m where m.active and not exists (
+        select 1 from public.menu_item_components c left join public.materials mt on mt.id = c.material_id
+         where c.menu_item_id = m.id and (c.recipe_id is not null or mt.kind = 'resale'))), '[]'::jsonb));
 end $$;
 
 -- Only the admin and super admin can switch the "sell only what is prepared" rule.
@@ -862,7 +927,7 @@ create function public.create_sale(p_items jsonb, p_method public.pay_method, p_
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare
   v_shift uuid; v_sale public.sales; v_total numeric; v_n int; v_found int; c record; v_prev jsonb; v_result jsonb;
-  v_enforce boolean; v_left numeric; v_debtor public.debtors; v_owed numeric := 0;
+  v_unlinked text; v_debtor public.debtors; v_owed numeric := 0;
 begin
   if not public.is_till() then raise exception 'Not allowed'; end if;
   -- A repeat of a sale that was already saved returns the original receipt.
@@ -918,45 +983,22 @@ begin
          quantity * price - private.line_total(quantity, price, deal_qty, deal_price)
   from _cart;
 
-  select sell_only_prepared into v_enforce from public.settings where id = 1;
-
-  -- Cooked food leaves the kitchen balance at the moment of sale
+  -- Every item must be linked to food or a drink the kitchen counts. Nothing is sold past zero.
+  select string_agg(k.name, ', ') into v_unlinked from _cart k
+   where not exists (select 1 from public.menu_item_components mc left join public.materials mt on mt.id = mc.material_id
+                      where mc.menu_item_id = k.menu_item_id and (mc.recipe_id is not null or mt.kind = 'resale'));
+  if v_unlinked is not null then
+    raise exception '% cannot be sold yet: it is not linked to any food or drink the kitchen counts. The admin sets this in Menu and Prices > Made from.', v_unlinked;
+  end if;
   for c in
-    select mc.recipe_id, r.name, r.yield_unit, sum(mc.quantity * k.quantity) as qty
+    select coalesce(mc.recipe_id, mc.material_id) as item_id, sum(mc.quantity * k.quantity) as qty
     from _cart k
-    join public.menu_item_components mc on mc.menu_item_id = k.menu_item_id and mc.recipe_id is not null
-    join public.recipes r on r.id = mc.recipe_id and not r.made_to_order
-    group by mc.recipe_id, r.name, r.yield_unit order by mc.recipe_id
+    join public.menu_item_components mc on mc.menu_item_id = k.menu_item_id
+    left join public.materials mt on mt.id = mc.material_id
+    where mc.recipe_id is not null or mt.kind = 'resale'
+    group by 1 order by 1
   loop
-    update public.recipes set ready_qty = ready_qty - c.qty
-     where id = c.recipe_id and (not v_enforce or ready_qty >= c.qty)
-    returning ready_qty into v_left;
-    if not found then
-      select ready_qty into v_left from public.recipes where id = c.recipe_id;
-      raise exception 'Not enough % ready: % left. The kitchen must record more before you can sell it.',
-        c.name, private.qty_text(floor(greatest(v_left, 0)));
-    end if;
-    insert into public.prepared_movements (recipe_id, type, quantity, sale_id)
-    values (c.recipe_id, 'sale', -c.qty, v_sale.id);
-  end loop;
-
-  -- Resale items (drinks, water) leave stock at the moment of sale
-  for c in
-    select mc.material_id, mt.name, sum(mc.quantity * k.quantity) as qty
-    from _cart k
-    join public.menu_item_components mc on mc.menu_item_id = k.menu_item_id and mc.material_id is not null
-    join public.materials mt on mt.id = mc.material_id and mt.kind = 'resale'
-    group by mc.material_id, mt.name order by mc.material_id
-  loop
-    update public.materials set stock_qty = stock_qty - c.qty
-     where id = c.material_id and (not v_enforce or stock_qty >= c.qty)
-    returning stock_qty into v_left;
-    if not found then
-      select stock_qty into v_left from public.materials where id = c.material_id;
-      raise exception 'Not enough % in stock: % left.', c.name, private.qty_text(floor(greatest(v_left, 0)));
-    end if;
-    insert into public.stock_movements (material_id, type, quantity, total_cost, sale_id)
-    values (c.material_id, 'sale', -c.qty, -round(c.qty * private.unit_cost_now(c.material_id), 2), v_sale.id);
+    perform private.counter_move(c.item_id, 'sale', -c.qty, '', v_sale.id);
   end loop;
   drop table _cart;
 
@@ -1010,11 +1052,9 @@ begin
     values (mv.material_id, 'void_return', -mv.quantity, -mv.total_cost, p_sale, 'Sale voided');
     update public.materials set stock_qty = stock_qty - mv.quantity where id = mv.material_id;
   end loop;
-  -- Food portions go back to the kitchen balance
-  for pv in select recipe_id, quantity from public.prepared_movements where sale_id = p_sale and type = 'sale' loop
-    insert into public.prepared_movements (recipe_id, type, quantity, sale_id, note)
-    values (pv.recipe_id, 'void_return', -pv.quantity, p_sale, 'Sale voided');
-    update public.recipes set ready_qty = ready_qty - pv.quantity where id = pv.recipe_id;
+  -- Food and drinks go back to the counter balance (older sales also return drinks to the store above)
+  for pv in select coalesce(recipe_id, material_id) as item_id, quantity from public.prepared_movements where sale_id = p_sale and type = 'sale' loop
+    perform private.counter_move(pv.item_id, 'void_return', -pv.quantity, 'Sale voided', p_sale);
   end loop;
 end $$;
 
@@ -1666,7 +1706,11 @@ begin
       raise exception '% is sold as part of: %. Remove it from those menu items first.', v_name, v_users;
     end if;
     if exists (select 1 from public.stock_movements where material_id = p_id)
+       or exists (select 1 from public.prepared_movements where material_id = p_id)
        or exists (select 1 from public.recipe_lines where material_id = p_id) then
+      if (select ready_qty from public.materials where id = p_id) <> 0 then
+        raise exception 'The cashier still has % recorded. Reset it to zero on the kitchen screen first.', v_name;
+      end if;
       if (select stock_qty from public.materials where id = p_id) <> 0 then
         raise exception 'The store still has % in stock. Count it to zero first (Stock > Count).', v_name;
       end if;
@@ -1696,17 +1740,22 @@ returns table (material_id uuid, qty numeric)
 language sql stable security definer set search_path = public as $$
   with recursive x(recipe_id, qty, depth) as (
     select pm.recipe_id, sum(pm.quantity), 0 from public.prepared_movements pm
-     where pm.type = 'produce' and private.local_date(pm.created_at) between p_from and p_to
+     where pm.type = 'produce' and pm.recipe_id is not null and private.local_date(pm.created_at) between p_from and p_to
      group by pm.recipe_id
     union all
     select l.sub_recipe_id, x.qty * l.quantity / r.yield_qty, x.depth + 1
       from x join public.recipes r on r.id = x.recipe_id
       join public.recipe_lines l on l.recipe_id = x.recipe_id and l.kind = 'recipe'
      where x.depth < 6)
-  select l.material_id, sum(x.qty * l.quantity / r.yield_qty)
-    from x join public.recipes r on r.id = x.recipe_id
-    join public.recipe_lines l on l.recipe_id = x.recipe_id and l.kind = 'material'
-   group by l.material_id
+  select material_id, sum(qty) from (
+    select l.material_id, x.qty * l.quantity / r.yield_qty as qty
+      from x join public.recipes r on r.id = x.recipe_id
+      join public.recipe_lines l on l.recipe_id = x.recipe_id and l.kind = 'material'
+    union all
+    select pm.material_id, pm.quantity from public.prepared_movements pm
+     where pm.type = 'produce' and pm.material_id is not null
+       and private.local_date(pm.created_at) between p_from and p_to) u
+   group by material_id
 $$;
 
 create function public.kitchen_report(p_from date, p_to date) returns jsonb
@@ -1718,19 +1767,22 @@ begin
 
   -- Food portions: brought forward, cooked, sold, written off, count corrections, left
   select coalesce(jsonb_agg(to_jsonb(f) order by f.name), '[]'::jsonb) into v_food from (
-    select r.id, r.name, r.yield_unit as unit, round(private.recipe_unit_cost(r.id), 2) as unit_cost,
+    select r.id, r.name, r.unit, r.unit_cost,
            coalesce(sum(pm.quantity) filter (where private.local_date(pm.created_at) < p_from), 0) as opening,
            coalesce(sum(pm.quantity) filter (where pm.type = 'produce' and private.local_date(pm.created_at) between p_from and p_to), 0) as produced,
            coalesce(-sum(pm.quantity) filter (where pm.type in ('sale','void_return') and private.local_date(pm.created_at) between p_from and p_to), 0) as sold,
            coalesce(-sum(pm.quantity) filter (where pm.type = 'write_off' and private.local_date(pm.created_at) between p_from and p_to), 0) as written_off,
            coalesce(sum(pm.quantity) filter (where pm.type = 'count' and private.local_date(pm.created_at) between p_from and p_to), 0) as count_change,
            coalesce(sum(pm.quantity) filter (where private.local_date(pm.created_at) <= p_to), 0) as closing
-      from public.recipes r join public.prepared_movements pm on pm.recipe_id = r.id
+      from (select id, name, yield_unit as unit, round(private.recipe_unit_cost(id), 2) as unit_cost from public.recipes
+            union all
+            select id, name, base_unit, round(private.unit_cost_now(id), 2) from public.materials where kind = 'resale') r
+      join public.prepared_movements pm on coalesce(pm.recipe_id, pm.material_id) = r.id
      where private.local_date(pm.created_at) <= p_to
-     group by r.id) f
+     group by r.id, r.name, r.unit, r.unit_cost) f
    where f.opening <> 0 or f.produced <> 0 or f.sold <> 0 or f.written_off <> 0 or f.count_change <> 0;
 
-  -- Drinks and other items bought to resell
+  -- Drinks and other items bought to resell: the store side (received, issued, counted)
   select coalesce(jsonb_agg(to_jsonb(x) order by x.name), '[]'::jsonb) into v_resale from (
     select m.id, m.name, m.base_unit as unit, round(private.unit_cost_now(m.id), 2) as unit_cost,
            coalesce(sum(s.quantity) filter (where private.local_date(s.created_at) < p_from), 0) as opening,
@@ -1758,7 +1810,7 @@ begin
                   where s.type = 'issue' and private.local_date(s.created_at) between p_from and p_to group by s.material_id) i
              on i.material_id = m.id
       left join private.expected_usage(p_from, p_to) e on e.material_id = m.id
-     where m.kind <> 'resale' and (i.qty is not null or e.qty is not null)) g;
+     where (i.qty is not null or e.qty is not null)) g;
 
   return jsonb_build_object('from', p_from, 'to', p_to, 'food', v_food, 'resale', v_resale, 'ingredients', v_ingr,
     'totals', jsonb_build_object(
@@ -1787,12 +1839,15 @@ begin
   truncate table public.prepared_movements, public.stock_movements, public.issue_batches, public.sale_lines,
     public.debt_repayments, public.sales, public.shifts, public.debtors, public.expenses, public.salary_advances,
     public.pay_run_lines, public.pay_runs, public.capital_entries, public.request_log restart identity;
-  update public.materials set stock_qty = 0, avg_cost = 0 where stock_qty <> 0 or avg_cost <> 0;
+  update public.materials set stock_qty = 0, avg_cost = 0, ready_qty = 0 where stock_qty <> 0 or avg_cost <> 0 or ready_qty <> 0;
   update public.recipes set ready_qty = 0 where ready_qty <> 0;
   alter sequence public.receipt_seq restart with 1;
   truncate table public.audit_log restart identity;
   return 'Test data deleted. The next receipt will be MW-000001.';
 end $$;
+
+create trigger audit_prepared_removed after delete on public.prepared_movements
+  for each row execute function private.audit();
 
 -- ---------- Row-level security ----------------------------------------
 do $$

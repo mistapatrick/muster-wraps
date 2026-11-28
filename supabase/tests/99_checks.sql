@@ -9,6 +9,9 @@ update public.profiles set active = true, role = case right(id::text,1)
   full_name = 'User ' || right(id::text,1);
 -- The older checks below sell without cooking first, so the kitchen rule starts switched off.
 update public.settings set sell_only_prepared = false;
+-- The till only sells what the kitchen has handed over, so the older checks start with plenty at the counter.
+update public.recipes set ready_qty = 500;
+update public.materials set ready_qty = 500 where kind = 'resale';
 
 \echo '== ADMIN: costs vs spreadsheet =='
 set role authenticated;
@@ -214,6 +217,7 @@ create function pg_temp.ready(p text) returns numeric language sql security defi
 -- Start this section from a clean kitchen
 delete from public.prepared_movements;
 update public.recipes set ready_qty = 0;
+update public.materials set ready_qty = 0;
 
 set role authenticated;
 select pg_temp.as_user(3);
@@ -263,7 +267,7 @@ select create_sale(pg_temp.cart('Jollof Rice', 2), 'cash', 2400) ->> 'total' as 
 select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Jollof Rice'))::int = 3, 'Jollof counted down to 3');
 select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 4), 'cash', 10000)$$, 'cannot sell more Jollof than prepared', 'Not enough Jollof Rice ready: 3 left%');
 select pg_temp.fails($$select create_sale(pg_temp.cart('Beef', 1), 'cash', 1000)$$, 'cannot sell beef before it is fried', 'Not enough Fried Beef%');
-select pg_temp.fails($$select create_sale(pg_temp.cart('Bottle Coke', 500), 'cash', 1000000)$$, 'cannot sell more Coke than in stock', 'Not enough Bottle Coke in stock%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Bottle Coke', 500), 'cash', 1000000)$$, 'cannot sell more Coke than in stock', 'Not enough Bottle Coke ready%');
 select pg_temp.fails($$select create_sale(jsonb_build_array(pg_temp.item('Buns'), pg_temp.item('Buns')), 'pos', 0)$$, 'same item twice in a cart refused');
 select pg_temp.as_user(6);
 select record_production(pg_temp.rid('Fried Beef'), 10);
@@ -362,6 +366,69 @@ select pg_temp.ok((select profit from item_performance(current_date - 60, curren
   (select sum(line_total - quantity * unit_cost) from sale_lines where name = 'Beef'), 'profit uses the offer price');
 reset role;
 
+\echo '== ONLY WHAT THE KITCHEN HANDED OVER, NEVER BELOW ZERO =='
+set role authenticated;
+select pg_temp.as_user(2);
+select set_sell_only_prepared(false);
+select pg_temp.as_user(6);
+select count_prepared(pg_temp.rid('Meat Pie'), 0, 'start');
+select record_production(pg_temp.rid('Meat Pie'), 2);
+select pg_temp.as_user(3);
+select open_shift(0) where not exists (select 1 from shifts where closed_at is null and cashier_id = auth.uid());
+select pg_temp.fails($$select create_sale(pg_temp.cart('Meat Pie', 3), 'cash', 5000)$$, 'cannot sell 3 when 2 were handed over, even with the old switch off', 'Not enough Meat Pie ready: 2 left%');
+select pg_temp.ok((menu_availability()->>'enforced')::boolean, 'till limit is always on');
+reset role;
+insert into public.menu_items (name, category, price) values ('Test Plate', 'Meals', 500);
+set role authenticated;
+select pg_temp.as_user(3);
+select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Test Plate'))::int = 0
+  and menu_availability()->'unlinked' ? (select id::text from menu_items where name='Test Plate'), 'unlinked menu item shows 0 and is flagged');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Test Plate', 1), 'cash', 500)$$, 'unlinked menu item cannot be sold', 'Test Plate cannot be sold yet%');
+reset role;
+delete from public.menu_items where name = 'Test Plate';
+set role authenticated;
+
+\echo '-- Drinks: the kitchen hands them to the cashier; the till sells only those'
+select pg_temp.as_user(6);
+reset role;
+select set_config('my.coke', (select id::text from public.materials where name = 'Bottle Coke'), false);
+select set_config('my.coke_store', (select stock_qty::text from public.materials where name = 'Bottle Coke'), false);
+set role authenticated;
+select pg_temp.as_user(6);
+select record_production(current_setting('my.coke')::uuid, 12, 'Fridge');
+select pg_temp.ok(jsonb_path_exists(prepared_balances(), '$[*] ? (@.name == "Bottle Coke" && @.kind == "resale" && @.ready_qty == 12)'), 'kitchen list shows 12 Coke at the counter');
+select pg_temp.as_user(3);
+select create_sale(pg_temp.cart('Bottle Coke', 3), 'cash', 1200) ->> 'total' as coke_sale;
+reset role;
+select pg_temp.ok((select ready_qty from public.materials where name='Bottle Coke') = 9, 'Coke counted down to 9 at the counter');
+select pg_temp.ok((select stock_qty::text from public.materials where name='Bottle Coke') = current_setting('my.coke_store'), 'store stock not touched by the sale (it was issued already)');
+set role authenticated;
+select pg_temp.fails($$select create_sale(pg_temp.cart('Bottle Coke', 10), 'cash', 10000)$$, 'cannot sell 10 Coke when 9 are left', 'Not enough Bottle Coke ready: 9 left%');
+
+\echo '-- Removing a wrong entry, and reset'
+select pg_temp.as_user(6);
+select record_production(pg_temp.rid('Meat Pie'), 50, 'typed 50 instead of 5');
+select pg_temp.fails($$select undo_production((select max(id) from prepared_movements where type='produce'))$$, 'a cook cannot remove an entry', 'Only the admin or data entry%');
+select pg_temp.as_user(5);
+select pg_temp.ok(jsonb_array_length(recent_production(pg_temp.rid('Meat Pie'))) >= 2, 'recent entries listed for checking');
+select undo_production((select (x->>'id')::bigint from jsonb_array_elements(recent_production(pg_temp.rid('Meat Pie'))) x where x->>'note' = 'typed 50 instead of 5'));
+select pg_temp.ok(pg_temp.ready('Meat Pie') = 2, 'wrong entry removed, back to 2');
+reset role;
+select pg_temp.ok(exists (select 1 from public.audit_log where entity = 'prepared_movements' and action = 'delete'), 'removal recorded in the activity log');
+set role authenticated;
+select pg_temp.as_user(3);
+select create_sale(pg_temp.cart('Meat Pie', 1), 'cash', 1000) ->> 'total';
+select pg_temp.as_user(5);
+select pg_temp.fails($$select undo_production((select (x->>'id')::bigint from jsonb_array_elements(recent_production(pg_temp.rid('Meat Pie'))) x order by x->>'at' desc limit 1))$$,
+  'cannot remove an entry once some was sold', '%already been sold%');
+select pg_temp.as_user(2);
+select count_prepared(pg_temp.rid('Meat Pie'), 0, 'Reset to zero by admin');
+select pg_temp.ok(pg_temp.ready('Meat Pie') = 0, 'admin reset Meat Pie to zero');
+select pg_temp.fails($$select count_prepared(pg_temp.rid('Meat Pie'), -1)$$, 'negative count refused');
+select pg_temp.fails($$select write_off_prepared(pg_temp.rid('Meat Pie'), 1, 'spoiled')$$, 'cannot write off below zero', 'Not enough Meat Pie ready: 0 left%');
+reset role;
+select pg_temp.fails($$update public.recipes set ready_qty = -1 where name = 'Meat Pie'$$, 'the database itself refuses a negative balance', '%ready_qty_check%');
+
 \echo '== DELETING MENU ITEMS, RECIPES AND RAW MATERIALS =='
 set role authenticated;
 select pg_temp.as_user(3);
@@ -384,7 +451,7 @@ select delete_item('menu', (select id from menu_items where name='Bottle Coke'))
 update menu_items set active = true where name = 'Bottle Coke';
 reset role;
 delete from public.menu_item_components where material_id = (select id from public.materials where name = 'Bottle Coke');
-update public.materials set stock_qty = 0 where name = 'Bottle Coke';
+update public.materials set stock_qty = 0, ready_qty = 0 where name = 'Bottle Coke';
 set role authenticated;
 select pg_temp.as_user(5);
 select pg_temp.ok(delete_item('material', (select id from stock_levels where name='Bottle Coke'))->>'result' = 'hidden', 'material with stock history hidden');
@@ -403,13 +470,13 @@ select pg_temp.ok((select count(*) from sales) + (select count(*) from shifts) +
   + (select count(*) from audit_log) + (select count(*) from issue_batches) = 0, 'activity cleared');
 select pg_temp.ok((select count(*) from menu_items) = 24 and (select count(*) from recipes) = 20 and (select count(*) from materials) = 53
   and (select count(*) from staff) = 2 and (select count(*) from profiles) = 6, 'setup kept: menu, recipes, materials, staff, logins');
-select pg_temp.ok((select sum(stock_qty) from materials) = 0 and (select sum(ready_qty) from recipes) = 0, 'stock and kitchen balances back to zero');
+select pg_temp.ok((select sum(stock_qty) + sum(ready_qty) from materials) = 0 and (select sum(ready_qty) from recipes) = 0, 'stock and kitchen balances back to zero');
 select pg_temp.ok((select price from menu_items where name = 'Jollof Rice') = 1200, 'prices kept');
 set role authenticated;
 select pg_temp.as_user(3);
 select open_shift(0) ->> 'opening_float';
 reset role;
-update public.settings set sell_only_prepared = false;
+update public.materials set ready_qty = 1 where name = 'Sachet Water';
 set role authenticated;
 select pg_temp.as_user(3);
 select pg_temp.ok((create_sale(pg_temp.cart('Sachet Water', 1), 'cash', 50)->>'receipt_no')::int = 1, 'receipts start again at MW-000001');

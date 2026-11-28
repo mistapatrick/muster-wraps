@@ -105,11 +105,10 @@ export default function DashboardPage() {
                   <h2 className="text-lg font-bold">Kitchen today</h2>
                   <Link href="/kitchen/report" className="text-sm font-semibold underline">Full kitchen and stock report</Link>
                 </div>
-                <p className="mb-2 text-xs text-neutral-600">Till limited to what the kitchen prepared: <b>{d.sell_only_prepared ? 'On' : 'Off'}</b> (change in Data Entry &gt; Business Info)</p>
                 {d.kitchen.some((k) => Number(k.produced) || Number(k.sold) || Number(k.left)) ? (
                   <div className="-mx-4 overflow-x-auto px-4">
                     <table className="w-full text-sm">
-                      <thead><tr className="border-b border-neutral-300 text-left text-xs text-neutral-600"><th className="py-1.5">Food</th><th className="text-right">Cooked</th><th className="text-right">Sold</th><th className="text-right">Left</th></tr></thead>
+                      <thead><tr className="border-b border-neutral-300 text-left text-xs text-neutral-600"><th className="py-1.5">Item</th><th className="text-right">Added</th><th className="text-right">Sold</th><th className="text-right">Left</th></tr></thead>
                       <tbody>
                         {d.kitchen.filter((k) => Number(k.produced) || Number(k.sold) || Number(k.left) || Number(k.wasted)).map((k) => (
                           <tr key={k.name} className="tabular border-b border-neutral-100">
@@ -122,7 +121,7 @@ export default function DashboardPage() {
                     </table>
                     {d.kitchen.some((k) => Number(k.old) > 0) ? <p className="mt-1 text-xs text-neutral-600">* includes food older than it keeps</p> : null}
                   </div>
-                ) : <p className="text-sm text-neutral-600">The kitchen has not recorded any food today.</p>}
+                ) : <p className="text-sm text-neutral-600">The kitchen has not recorded any food or drinks today.</p>}
               </Card>
             ) : null}
 

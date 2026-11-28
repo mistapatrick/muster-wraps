@@ -74,25 +74,26 @@ export default function KitchenReportPage() {
         </div>
 
         <Card>
-          <h2 className="mb-1 font-bold">Food: cooked, sold, left</h2>
-          {data.food.length ? <Table head={['Food', 'Brought forward', 'Cooked', 'Sold', 'Written off', 'Count +/-', 'Left']}
+          <h2 className="mb-1 font-bold">At the till: brought forward, added, sold, left</h2>
+          <p className="mb-2 text-xs text-neutral-600">Food the kitchen cooked and drinks it handed to the cashier, like the B/f, P/d, S/d and Re columns of the old notebook.</p>
+          {data.food.length ? <Table head={['Item', 'Brought forward', 'Added', 'Sold', 'Written off', 'Count +/-', 'Left']}
             rows={data.food.map((f) => [`${f.name} (${f.unit})`, num(f.opening), num(f.produced), num(f.sold), num(f.written_off),
               <span key="c" className={Number(f.count_change) < 0 ? 'text-wrap' : ''}>{signed(f.count_change)}</span>, <b key="l">{num(f.closing)}</b>])} />
-            : <Empty>The kitchen recorded no food in this period.</Empty>}
+            : <Empty>The kitchen recorded nothing in this period.</Empty>}
         </Card>
 
         <Card>
-          <h2 className="mb-1 font-bold">Drinks and items for resale</h2>
-          {data.resale.length ? <Table head={['Item', 'Brought forward', 'Received', 'Sold', 'Count +/-', 'Left']}
-            rows={data.resale.map((r) => [`${r.name} (${r.unit})`, num(r.opening), num(r.received), num(r.sold),
+          <h2 className="mb-1 font-bold">Drinks in the store</h2>
+          {data.resale.length ? <Table head={['Item', 'Brought forward', 'Received', 'Issued to kitchen', 'Count +/-', 'Left in store']}
+            rows={data.resale.map((r) => [`${r.name} (${r.unit})`, num(r.opening), num(r.received), num(r.issued + r.sold),
               <span key="c" className={Number(r.count_change) < 0 ? 'text-wrap' : ''}>{signed(r.count_change)}</span>, <b key="l">{num(r.closing)}</b>])} />
             : <Empty>No resale stock movement in this period.</Empty>}
         </Card>
 
         <Card>
           <h2 className="mb-1 font-bold">Ingredient check</h2>
-          <p className="mb-2 text-xs text-neutral-600">Issued = what left the store. Recipes needed = worked out from the food the kitchen recorded. Biggest naira differences first.</p>
-          {data.ingredients.length ? <Table head={['Ingredient', 'Issued', 'Recipes needed', 'Difference', 'Naira']}
+          <p className="mb-2 text-xs text-neutral-600">Issued = what left the store. Needed = worked out from the food recorded (by recipe) and the drinks handed to the cashier. Biggest naira differences first.</p>
+          {data.ingredients.length ? <Table head={['Ingredient or drink', 'Issued', 'Needed', 'Difference', 'Naira']}
             rows={data.ingredients.map((g) => [`${g.name} (${g.unit})`, num(g.issued), num(g.expected), signed(g.difference),
               <span key="n" className={Math.abs(Number(g.difference_cost)) >= 1 ? 'text-wrap' : ''}>{naira(g.difference_cost)}</span>])} />
             : <Empty>No issues and no cooking in this period.</Empty>}

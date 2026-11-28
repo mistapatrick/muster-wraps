@@ -46,7 +46,7 @@ export interface SaleReceipt {
 
 /** Food portions the kitchen has ready, from prepared_balances() */
 export interface Prepared {
-  id: string; name: string; yield_unit: string; keeps_days: number; ready_qty: number
+  id: string; name: string; kind: 'food' | 'resale'; yield_unit: string; keeps_days: number; ready_qty: number
   produced_today: number; sold_today: number; wasted_today: number; old_qty: number; on_menu: boolean
   last_cooked: string | null
 }
@@ -56,7 +56,7 @@ export interface IssueBatch {
   kitchen_note: string; mine: boolean
   lines: { name: string; quantity: number; base_unit: string }[]
 }
-export interface Availability { enforced: boolean; items: Record<string, number> }
+export interface Availability { enforced: boolean; items: Record<string, number>; unlinked?: string[] }
 
 export interface Debtor {
   id: string; name: string; phone: string; credit_limit: number; note: string; active: boolean

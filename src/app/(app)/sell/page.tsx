@@ -11,7 +11,7 @@ import { useRequestRef } from '@/lib/ref'
 
 const CATEGORIES = ['All', 'Meals', 'Soup & Swallow', 'Proteins', 'Pastries', 'Drinks']
 type Cart = Record<string, number>
-const NO_AVAILABILITY: Availability = { enforced: false, items: {} }
+const NO_AVAILABILITY: Availability = { enforced: false, items: {}, unlinked: [] }
 
 export default function SellPage() {
   const toast = useToast()
@@ -60,7 +60,9 @@ export default function SellPage() {
   useEffect(() => localStorage.setItem('mw_cart', JSON.stringify(cart)), [cart])
 
   const menu = data?.menu ?? []
-  const left = (id: string): number | null => (id in avail.items ? avail.items[id] : null)
+  // Once counts are loaded, an item missing from them has nothing recorded, so 0 can be sold.
+  const left = (id: string): number | null => (id in avail.items ? avail.items[id] : avail.enforced ? 0 : null)
+  const unlinked = (id: string) => (avail.unlinked ?? []).includes(id)
   const lines = useMemo(() => menu.filter((m) => cart[m.id] > 0).map((m) => {
     const qty = cart[m.id]
     const full = qty * Number(m.price)
@@ -79,7 +81,7 @@ export default function SellPage() {
   const bump = (id: string, by: number) =>
     setCart((c) => {
       const next = { ...c }
-      const cap = avail.enforced && id in avail.items ? avail.items[id] : 999
+      const cap = avail.enforced ? (avail.items[id] ?? 0) : 999
       const qty = Math.min((next[id] ?? 0) + by, 999, by > 0 ? cap : Infinity)
       if (qty <= 0) delete next[id]
       else next[id] = qty
@@ -87,7 +89,8 @@ export default function SellPage() {
     })
   function tap(m: MenuItem) {
     const l = left(m.id)
-    if (avail.enforced && l != null && (cart[m.id] ?? 0) >= l) {
+    if (unlinked(m.id)) return toast(`${m.name} is not set up for counting yet. Ask the admin.`, 'error')
+    if (l != null && (cart[m.id] ?? 0) >= l) {
       return toast(l === 0 ? `${m.name} is finished. Ask the kitchen.` : `Only ${l} ${m.name} left`, 'error')
     }
     bump(m.id, 1)
@@ -165,16 +168,14 @@ export default function SellPage() {
         ))}
       </div>
 
-      {avail.enforced ? (
-        <p className="no-print mb-2 text-xs text-neutral-600">Numbers in grey show how many are left. Items the kitchen has not recorded show as finished.</p>
-      ) : null}
+      <p className="no-print mb-2 text-xs text-neutral-600">You can only sell what the kitchen has handed over. The number on each item is how many are left.</p>
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
         {shown.map((m) => {
           const qty = cart[m.id] ?? 0
           const l = left(m.id)
           const remaining = l == null ? null : l - qty
-          const finished = avail.enforced && l != null && l <= 0
+          const finished = unlinked(m.id) || (l != null && l <= 0)
           return (
             <button key={m.id} type="button" onClick={() => tap(m)} aria-disabled={finished}
               className={`relative flex min-h-24 flex-col justify-between rounded-2xl border-2 p-3 text-left transition active:scale-[0.98] ${finished ? 'border-neutral-200 bg-neutral-100 opacity-60' : qty ? 'border-brand bg-white' : 'border-neutral-200 bg-white'}`}>
@@ -182,7 +183,7 @@ export default function SellPage() {
               {m.deal_qty ? <span className="text-xs font-semibold text-ring">Offer: {offerText(m.deal_qty, m.deal_price)}</span> : null}
               <span className="flex items-end justify-between gap-1">
                 <span className="tabular text-lg font-bold text-wrap">{naira(m.price)}</span>
-                {finished ? <Badge tone="bad">Finished</Badge>
+                {unlinked(m.id) ? <Badge tone="bad">Not set up</Badge> : finished ? <Badge tone="bad">Finished</Badge>
                   : remaining != null ? <span className={`tabular text-xs font-semibold ${remaining <= 3 ? 'text-wrap' : 'text-neutral-500'}`}>{remaining} left</span> : null}
               </span>
               {qty ? <span className="absolute right-2 top-2 flex h-8 min-w-8 items-center justify-center rounded-full bg-brand px-2 text-sm font-bold">{qty}</span> : null}

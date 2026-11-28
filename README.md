@@ -263,8 +263,11 @@ A **new** Supabase project set up from the latest `01_schema.sql` already includ
 | 17 Nov 2026 | `05_update_safe_retries.sql` | Safe retries: a sale, delivery, issue, shift, expense, advance or capital entry is never recorded twice when a reply is lost and the user taps again |
 | 27 Nov 2026 | `06_update_kitchen_credit.sql` | Kitchen role; food prepared and counted down at the till; the till can be limited to what the kitchen prepared and drinks in stock; kitchen confirms store issues; multi-buy offers (2 for ₦500); credit sales to approved debtors with limits; debtors book with repayments, days running and days to clear; Kitchen and Stock Report; command to delete test data |
 | 27 Nov 2026 | `07_update_delete_items.sql` | Delete button on menu items, recipes and raw materials (admin, super admin, data entry). Anything with past sales, stock or kitchen records is hidden instead, so reports stay correct |
+| 27 Nov 2026 | `08_update_counter_only.sql` | The till always sells only what the kitchen has handed over (food and drinks), never below zero, no switch. Menu items not linked to food or a drink cannot be sold. Admin, super admin and data entry can view, remove a mistaken entry, reset to zero or delete on the kitchen screen. Any negative balance is set to zero |
 
-Run the update scripts **in order** (04, 05, 06, then 07). If you ever run 04 again, run 05, 06 and 07 again straight after it.
+Run the update scripts **in order** (04, 05, 06, 07, then 08). If you ever run 04 again, run 05 to 08 again straight after it.
+
+**After installing 08:** drinks and water reach the till the same way as food. The storekeeper issues them to the kitchen (**Stock > Issue**), and the kitchen records what it hands to the cashier on the **Food Ready** screen. Any menu item listed in red at the top of that screen ("Menu items the till cannot sell") needs **Made from** set in **Menu and Prices**, or deleting.
 
 **After installing 06:** the till limit starts **off**, so selling carries on as before. Once the kitchen has entered
 the day's food on the **Food Ready** screen, the admin switches it on in **Data Entry > Business Info > Kitchen and
@@ -298,7 +301,8 @@ and opening balances (More > Opening Balances and Capital) before the first real
 | Cashier sees "Open your shift first" | The shift has not been opened today | Tap **Shift**, count the till, tap **Open Shift** |
 | After an update, opening a shift fails with "function ... does not exist" | The database script for the update was not run | Run the `04_` script in the Supabase SQL Editor (F3, step 1) |
 | After an update, selling or saving fails with "function ... does not exist" or "could not find the function" | An update script was not run | Run `05_update_safe_retries.sql` then `06_update_kitchen_credit.sql` in the Supabase SQL Editor |
-| Cashier sees "Not enough ... ready" or an item shows **Finished** | The kitchen has not recorded that food, or it is sold out | Kitchen: Food Ready > **+ Cooked**. If the kitchen does not count an item (for example eba made on request), tick **Made to order** on its recipe |
+| Cashier sees "Not enough ... ready" or an item shows **Finished** | The kitchen has not recorded that food or drink, or it is sold out | Kitchen: Food Ready > **+ Cooked** (food) or **+ Handed to cashier** (drinks) |
+| An item shows **Not set up** on the Sell screen | The menu item is not linked to any food or drink | Menu and Prices > the item > **Made from**: add the recipe or drink |
 | Tapping Delete says the item "is used by" something | A recipe or material is still part of a menu item or another recipe | Remove it from those first, as the message says, then delete again |
 | After an update, Delete fails with "could not find the function" | Update 4 was not run | Run `07_update_delete_items.sql` in the Supabase SQL Editor |
 | Credit sale refused: "can only take ... more on credit" | The customer has reached their limit | Take payment another way, or the admin raises the limit under Debtors > Edit |
@@ -331,7 +335,8 @@ All but the Cashier are signed out after 15 minutes idle.
 | Update 1: shift opening and handover, for databases set up before 16 Nov 2026 | `supabase/04_update_shift_opening.sql` (frozen as shipped) |
 | Update 2: safe retries, for databases set up before 17 Nov 2026 | `supabase/05_update_safe_retries.sql` (generated from `01_schema.sql`) |
 | Update 3: kitchen, availability, offers, credit and debtors, for databases set up before 27 Nov 2026 | `supabase/06_update_kitchen_credit.sql` (frozen as shipped) |
-| Update 4: deleting menu items, recipes and raw materials | `supabase/07_update_delete_items.sql` (built from `01_schema.sql`) |
+| Update 4: deleting menu items, recipes and raw materials | `supabase/07_update_delete_items.sql` (frozen as shipped) |
+| Update 5: the till sells only what the kitchen handed over | `supabase/08_update_counter_only.sql` (built from `01_schema.sql`) |
 | Delete test data, keep setup | `supabase/90_delete_test_data.sql` calls `private.delete_test_data()`, which the app cannot reach |
 | Safe-retry references in the app | `src/lib/ref.ts` |
 | Support line text and number | `src/lib/brand.ts` |
@@ -381,7 +386,7 @@ pg_dump "CONNECTION-STRING" --schema=public --no-owner -Fc -f muster-backup-$(da
 | Update 3 (27 Nov 2026) | Kitchen role sees no prices or costs; ready portions and debtor balances cannot be typed in, only changed by guarded functions; credit limit checked inside the sale with the debtor row locked; recording food, write-offs, repayments and new debtors use the same safe-retry references; the kitchen cannot confirm an issue it made itself; the delete-test-data function is in the private schema, unreachable from the app, and needs an exact phrase | Tested |
 | Remaining, low | Text fields refuse `<` and `>` in the browser only. This is extra; the real protection is React's escaping. Any future export (CSV, email) must escape text too | Accepted |
 
-**Tested:** the database on PostgreSQL 16 as each of the six roles (98 checks), on a fresh install and on an old install upgraded with 04, 05, 06 and 07 (06 and 07 run twice); a clean install and production build
+**Tested:** the database on PostgreSQL 16 as each of the six roles (115 checks), on a fresh install and on an old install upgraded with 04 to 08 (06, 07 and 08 run twice); a clean install and production build
 from the zip; every screen opened in Chrome at phone and desktop size against recorded data.
 **Not yet tested:** the app against a live Supabase project, and the click-by-click steps on the Supabase,
 GitHub and Vercel websites. Part E is that test.
