@@ -17,6 +17,8 @@ export function useProfile() {
 
 /** Ends the session on this device and on the server, then returns to the login screen. */
 export async function signOut(reason?: string) {
+  // Recorded in the Activity Log before the session ends
+  try { await supabase().rpc('log_event', { p_action: reason === 'idle' ? 'idle_sign_out' : 'sign_out' }) } catch { /* offline */ }
   try {
     await supabase().auth.signOut()
   } catch { /* still clear the server cookies below */ }
@@ -128,6 +130,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
   }
 
   const nav = NAV[profile.role]
+  const home = HOME[profile.role]
   const isActive = (href: string) => pathname === href || (href !== '/entry' && href !== '/kitchen' && pathname.startsWith(href + '/')) || (href === '/stock/levels' && pathname.startsWith('/stock/') && !nav.some((n) => n.href === pathname))
   const allowed = pathname !== '/' && canOpen(profile.role, pathname)
 
@@ -135,6 +138,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
     <ProfileCtx.Provider value={profile}>
       <ToastProvider>
         <header className="no-print sticky top-0 z-40 flex h-14 items-center gap-3 bg-ink px-3 text-white md:px-5">
+          <BackButton home={home} />
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/logo.png" alt="" className="h-10 w-10 rounded-full ring-1 ring-ring" />
           <div className="min-w-0 flex-1">
@@ -158,5 +162,34 @@ export default function AppShell({ children }: { children: ReactNode }) {
         </div>
       </ToastProvider>
     </ProfileCtx.Provider>
+  )
+}
+
+/**
+ * Back to the previous screen in the app. With nothing earlier in this tab it goes to the role's home screen,
+ * so it never leaves the app or lands on the sign-in page.
+ */
+function BackButton({ home }: { home: string }) {
+  const pathname = usePathname()
+  const router = useRouter()
+  const [depth, setDepth] = useState(0)
+  useEffect(() => {
+    if (pathname === '/') return   // the start page only forwards to the home screen
+    let n = 0
+    try { n = Number(sessionStorage.getItem('mw_depth') ?? '0') + 1; sessionStorage.setItem('mw_depth', String(n)) } catch { /* private mode */ }
+    setDepth(n)
+  }, [pathname])
+  if (pathname === home && depth <= 1) return null
+  function back() {
+    try { sessionStorage.setItem('mw_depth', String(Math.max(depth - 2, 0))) } catch { /* ignore */ }
+    if (depth > 1 && window.history.length > 1) router.back()
+    else router.push(home)
+  }
+  return (
+    <button type="button" onClick={back} aria-label="Back to the previous page"
+      className="flex min-h-11 items-center gap-1 rounded-lg pl-1 pr-2 text-sm font-semibold text-white hover:bg-white/10">
+      <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6" /></svg>
+      <span className="hidden sm:inline">Back</span>
+    </button>
   )
 }

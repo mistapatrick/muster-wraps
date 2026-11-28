@@ -12,14 +12,16 @@ import { useProfile } from '@/components/AppShell'
 import DeleteButton from '@/components/DeleteButton'
 import KitchenTabs from '@/components/KitchenTabs'
 
-const REASONS = ['Spoiled', 'Staff meal', 'Dropped', 'Broken', 'Given out free']
+const REASONS = ['Staff meal', 'Waste', 'Charity', 'Spoiled', 'Broken']
 interface Entry { id: number; quantity: number; note: string; at: string; by: string | null }
 
 export default function KitchenPage() {
   const toast = useToast()
   const req = useRequestRef()
   const { role } = useProfile()
-  const office = role === 'super_admin' || role === 'admin' || role === 'data_entry'
+  const office = ['super_admin', 'admin', 'data_entry', 'store_data'].includes(role)
+  // Only the owner resets, corrects or writes off what is at the till
+  const owner = role === 'super_admin' || role === 'admin'
   const { data, loading, error, reload } = useLoad(async () => {
     const [items, avail, menu] = await Promise.all([
       q<Prepared[]>(supabase().rpc('prepared_balances')),
@@ -44,7 +46,6 @@ export default function KitchenPage() {
   const drinks = useMemo(() => items.filter((p) => p.kind === 'resale' && match(p)), [items, s]) // eslint-disable-line react-hooks/exhaustive-deps
   const other = useMemo(() => items.filter((p) => p.kind === 'food' && !p.on_menu && match(p)), [items, s]) // eslint-disable-line react-hooks/exhaustive-deps
   const old = items.filter((p) => p.kind === 'food' && Number(p.old_qty) > 0)
-  const addLabel = (p: Prepared) => (p.kind === 'resale' ? '+ Handed to cashier' : '+ Cooked')
 
   async function save() {
     if (!mode) return
@@ -102,13 +103,13 @@ export default function KitchenPage() {
         <p className="tabular mt-2 text-sm text-neutral-700">Today: {p.kind === 'resale' ? 'handed over' : 'cooked'} {num(p.produced_today)} · sold {num(p.sold_today)}{Number(p.wasted_today) ? ` · written off ${num(p.wasted_today)}` : ''}</p>
         {p.kind === 'food' && Number(p.old_qty) > 0 ? <p className="mt-1"><Badge tone="warn">{num(p.old_qty)} older than {p.keeps_days} days: sell first or write off</Badge></p> : null}
         <div className="mt-3 flex gap-2">
-          <Button variant="secondary" size="sm" onClick={() => { setMode({ kind: 'waste', item: p }); setQty(''); setNote('') }} disabled={ready <= 0}>Spoiled / given out</Button>
-          <Button size="sm" className="flex-1" onClick={() => { setMode({ kind: 'cook', item: p }); setQty(''); setNote('') }}>{addLabel(p)}</Button>
+          {owner ? <Button variant="secondary" size="sm" onClick={() => { setMode({ kind: 'waste', item: p }); setQty(''); setNote('') }} disabled={ready <= 0}>Staff / waste / charity</Button> : null}
+          <Button size="sm" className="flex-1" onClick={() => { setMode({ kind: 'cook', item: p }); setQty(''); setNote('') }}>+ Post to till</Button>
         </div>
         {office ? (
           <div className="mt-2 flex flex-wrap gap-2 border-t border-neutral-100 pt-2">
-            <Button variant="ghost" size="sm" onClick={() => openEntries(p)}>Entries</Button>
-            <Button variant="ghost" size="sm" onClick={() => reset(p)} disabled={ready === 0}>Reset to 0</Button>
+            {owner ? <Button variant="ghost" size="sm" onClick={() => openEntries(p)}>Entries</Button> : null}
+            {owner ? <Button variant="ghost" size="sm" onClick={() => reset(p)} disabled={ready === 0}>Reset to 0</Button> : null}
             <span className="flex-1" />
             <DeleteButton size="sm" kind={p.kind === 'resale' ? 'material' : 'recipe'} id={p.id} name={p.name} onDone={reload} />
           </div>
@@ -120,7 +121,8 @@ export default function KitchenPage() {
   return (
     <>
       <KitchenTabs />
-      <PageTitle title="Food and Drinks at the Till" hint="The cashier can only sell what is recorded here. Each time food is ready, or drinks are handed to the cashier, tap the orange button and enter how many." />
+      <PageTitle title="Post to the Till" hint="The cashier can only sell what is posted here. Each time meals or pastries are ready, or drinks are handed to the cashier, tap + Post to till and enter how many." />
+      {!owner ? <p className="mb-3 text-sm text-neutral-600">Made a mistake, or something spoiled, was eaten by staff or given to charity? Tell the owner. Only she can correct or write off what is at the till.</p> : null}
       <Loaded loading={loading} error={error} reload={reload}>
         {office && data?.unlinked.length ? (
           <Card className="mb-3 border-red-200 bg-red-50">
@@ -148,13 +150,13 @@ export default function KitchenPage() {
       </Loaded>
 
       <Modal open={!!mode} onClose={() => setMode(null)}
-        title={mode ? (mode.kind === 'cook' ? `${mode.item.kind === 'resale' ? 'Handed to cashier' : 'Cooked'}: ${mode.item.name}` : `Write off: ${mode.item.name}`) : ''}
+        title={mode ? (mode.kind === 'cook' ? `Post to till: ${mode.item.name}` : `Staff, waste or charity: ${mode.item.name}`) : ''}
         footer={<><Button variant="secondary" onClick={() => setMode(null)}>Cancel</Button>
-          <Button className="flex-1" variant={mode?.kind === 'waste' ? 'danger' : 'primary'} busy={busy} onClick={save}>{mode?.kind === 'cook' ? 'Add to the till' : 'Write off'}</Button></>}>
+          <Button className="flex-1" variant={mode?.kind === 'waste' ? 'danger' : 'primary'} busy={busy} onClick={save}>{mode?.kind === 'cook' ? 'Post to till' : 'Take off the till'}</Button></>}>
         {mode ? (
           <>
             <p className="text-sm">At the till now: <b className="tabular">{num(Number(mode.item.ready_qty))} {mode.item.yield_unit}</b></p>
-            <Field label={mode.kind === 'cook' ? (mode.item.kind === 'resale' ? `How many ${mode.item.yield_unit} did you hand to the cashier?` : `How many ${mode.item.yield_unit} did you just cook?`) : `How many ${mode.item.yield_unit}?`}
+            <Field label={mode.kind === 'cook' ? (mode.item.kind === 'resale' ? `How many ${mode.item.yield_unit} are you handing to the cashier?` : `How many ${mode.item.yield_unit} are ready for sale?`) : `How many ${mode.item.yield_unit}?`}
               hint={mode.kind === 'cook' ? (mode.item.kind === 'resale' ? 'Count the bottles or sachets as you hand them over, for example 24.' : 'Count what is ready to serve, for example 12 plates of jollof or 17 moi moi.') : undefined}>
               <NumberInput value={qty} onChange={(e) => setQty(e.target.value.replace(/[^\d.]/g, ''))} placeholder="0" autoFocus />
             </Field>
@@ -166,7 +168,7 @@ export default function KitchenPage() {
               </div>
             ) : null}
             <Field label={mode.kind === 'cook' ? 'Note (optional)' : 'Reason'}>
-              <Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} placeholder={mode.kind === 'cook' ? 'Second pot' : 'Soup went sour'} />
+              <Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} placeholder={mode.kind === 'cook' ? 'Second pot' : 'Two plates for the cleaners'} />
             </Field>
           </>
         ) : null}

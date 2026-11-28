@@ -6,24 +6,27 @@ import { POWERED_BY, SUPPORT_LINE } from '@/lib/brand'
 import { useRequestRef } from '@/lib/ref'
 import { dateOnly, errorText, monthLabel, monthStart, naira, today } from '@/lib/format'
 import { amountSchema, firstError, qtySchema, staffSchema } from '@/lib/schemas'
-import type { Account, PayRun, PayRunLine, Staff } from '@/lib/types'
+import type { Account, PayItem, PayRun, PayRunLine, Staff } from '@/lib/types'
 import { Badge, Button, Card, Empty, Field, Input, Loaded, Modal, NumberInput, PageTitle, PrintArea, q, Segmented, Select, Toggle, useLoad, useToast } from '@/components/ui'
 
-type Tab = 'runs' | 'staff' | 'advances'
+type Tab = 'runs' | 'staff' | 'advances' | 'deductions'
 type StaffForm = { id?: string; name: string; job_title: string; phone: string; pay_type: Staff['pay_type']; rate: string; active: boolean }
 interface Advance { id: string; staff_id: string; advance_date: string; amount: number; account: Account; recovered_run: string | null }
+interface Deduction { id: string; staff_id: string; deduction_date: string; kind: 'infraction' | 'damage' | 'other'; reason: string; amount: number; recovered_run: string | null }
+const KIND: Record<string, string> = { advance: 'Salary advance', infraction: 'Infraction', damage: 'Damage', other: 'Other deduction' }
 
 export default function PayrollPage() {
   const toast = useToast()
   const [tab, setTab] = useState<Tab>('runs')
   const { data, loading, error, reload } = useLoad(async () => {
-    const [staff, runs, advances, biz] = await Promise.all([
+    const [staff, runs, advances, deductions, biz] = await Promise.all([
       q<Staff[]>(supabase().from('staff').select('*').order('name')),
       q<PayRun[]>(supabase().from('pay_runs').select('*').order('period_month', { ascending: false }).limit(24)),
       q<Advance[]>(supabase().from('salary_advances').select('*').order('advance_date', { ascending: false }).limit(60)),
+      q<Deduction[]>(supabase().from('staff_deductions').select('*').order('deduction_date', { ascending: false }).order('created_at', { ascending: false }).limit(100)),
       q<{ business_name: string }>(supabase().from('settings').select('business_name').eq('id', 1).single()),
     ])
-    return { staff, runs, advances, biz }
+    return { staff, runs, advances, deductions, biz }
   })
   const [busy, setBusy] = useState(false)
   const advReq = useRequestRef()
@@ -56,13 +59,37 @@ export default function PayrollPage() {
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
   }
 
+  /* ----- deductions ----- */
+  const dedReq = useRequestRef()
+  const [ded, setDed] = useState<{ staff_id: string; kind: Deduction['kind']; reason: string; amount: string } | null>(null)
+  async function saveDeduction() {
+    if (!ded) return
+    const r = firstError(qtySchema, ded.amount)
+    if (!ded.staff_id) return toast('Choose a staff member', 'error')
+    if (r.error) return toast(r.error, 'error')
+    if (ded.reason.trim().length < 3) return toast('Say what the deduction is for', 'error')
+    if (/[<>]/.test(ded.reason)) return toast('The reason cannot contain < or >', 'error')
+    setBusy(true)
+    try {
+      const row = { staff_id: ded.staff_id, kind: ded.kind, reason: ded.reason.trim(), amount: r.data, deduction_date: today() }
+      await q(supabase().from('staff_deductions').upsert({ ...row, client_ref: dedReq.refFor(row) }, { onConflict: 'client_ref', ignoreDuplicates: true }))
+      dedReq.reset()
+      toast('Deduction recorded. It will be taken from the next pay run.'); setDed(null); reload()
+    } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
+  }
+  async function deleteDeduction(d: Deduction) {
+    if (!window.confirm(`Delete the ${KIND[d.kind].toLowerCase()} of ${naira(d.amount)} for ${staffName(d.staff_id)}?`)) return
+    try { await q(supabase().from('staff_deductions').delete().eq('id', d.id)); toast('Deduction deleted'); reload() } catch (e) { toast(errorText(e), 'error') }
+  }
+
   /* ----- pay runs ----- */
   const [month, setMonth] = useState(today().slice(0, 7))
   const [run, setRun] = useState<PayRun | null>(null)
   const [lines, setLines] = useState<PayRunLine[]>([])
   const [account, setAccount] = useState<Account>('bank')
   const [slip, setSlip] = useState<PayRunLine | null>(null)
-  const loadLines = async (id: string) => setLines(await q<PayRunLine[]>(supabase().from('pay_run_lines').select('*').eq('run_id', id).order('staff_name')))
+  // The database works out each person's advances and deductions, what waits for next month, and the balance to pay
+  const loadLines = async (id: string) => setLines(await q<PayRunLine[]>(supabase().rpc('pay_run_detail', { p_run: id })))
   async function createRun() {
     setBusy(true)
     try {
@@ -72,7 +99,7 @@ export default function PayrollPage() {
     } catch (e) { toast(errorText(e), 'error') } finally { setBusy(false) }
   }
   async function openRun(r: PayRun) { setRun(r); setLines([]); try { await loadLines(r.id) } catch (e) { toast(errorText(e), 'error') } }
-  async function editLine(l: PayRunLine, field: 'gross' | 'bonus' | 'deductions', value: string) {
+  async function editLine(l: PayRunLine, field: 'gross' | 'bonus', value: string) {
     const r = firstError(amountSchema, value)
     if (r.error) return toast(r.error, 'error')
     if (Number(r.data) === Number(l[field])) return
@@ -96,7 +123,7 @@ export default function PayrollPage() {
   return (
     <>
       <PageTitle title="Payroll" hint="Staff, salary advances and monthly pay." />
-      <Segmented value={tab} onChange={setTab} options={[{ value: 'runs', label: 'Pay runs' }, { value: 'staff', label: 'Staff' }, { value: 'advances', label: 'Advances' }]} />
+      <Segmented value={tab} onChange={setTab} options={[{ value: 'runs', label: 'Pay runs' }, { value: 'staff', label: 'Staff' }, { value: 'advances', label: 'Advances' }, { value: 'deductions', label: 'Deductions' }]} />
       <div className="mt-4">
         <Loaded loading={loading} error={error} reload={reload}>
           {tab === 'staff' ? (
@@ -107,6 +134,20 @@ export default function PayrollPage() {
                   <div className="flex justify-between gap-2"><p className="font-semibold">{s.name}</p><p className="tabular font-bold">{naira(s.rate)}<span className="text-xs font-normal text-neutral-500"> /{s.pay_type === 'monthly' ? 'month' : 'day'}</span></p></div>
                   <p className="text-sm text-neutral-600">{s.job_title || 'No job title'}{!s.active ? ' · inactive' : ''}</p>
                 </Card>))}</div> : <Empty>No staff yet. Add the people you pay.</Empty>}
+            </>
+          ) : tab === 'deductions' ? (
+            <>
+              <p className="mb-2 text-sm text-neutral-600">Money to take from a staff member&apos;s pay for lateness or other infractions, damage, or anything else. Each is taken from the next pay run, oldest first. If it is more than what is left of that month&apos;s pay, the rest waits for the following month.</p>
+              <Button className="mb-3" onClick={() => setDed({ staff_id: '', kind: 'infraction', reason: '', amount: '' })} disabled={!data?.staff.length}>+ Record deduction</Button>
+              {data?.deductions.length ? <div className="space-y-2">{data.deductions.map((d) => (
+                <Card key={d.id} className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-semibold">{staffName(d.staff_id)} · {KIND[d.kind]}</p>
+                    <p className="text-sm text-neutral-600">{dateOnly(d.deduction_date)} · {d.reason}</p>
+                    {!d.recovered_run ? <button type="button" className="text-xs font-semibold text-wrap underline" onClick={() => deleteDeduction(d)}>Delete</button> : null}
+                  </div>
+                  <div className="text-right"><p className="tabular font-bold">{naira(d.amount)}</p>{d.recovered_run ? <Badge tone="good">Taken from pay</Badge> : <Badge tone="warn">Pending</Badge>}</div>
+                </Card>))}</div> : <Empty>No deductions recorded.</Empty>}
             </>
           ) : tab === 'advances' ? (
             <>
@@ -155,26 +196,36 @@ export default function PayrollPage() {
         </>) : null}
       </Modal>
 
+      <Modal open={!!ded} onClose={() => setDed(null)} title="Deduction from pay" footer={<Button className="flex-1" size="lg" busy={busy} onClick={saveDeduction}>Record deduction</Button>}>
+        {ded ? (<>
+          <Field label="Staff member"><Select value={ded.staff_id} onChange={(e) => setDed({ ...ded, staff_id: e.target.value })}><option value="">Choose</option>{data?.staff.filter((s) => s.active).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</Select></Field>
+          <Segmented value={ded.kind} onChange={(v) => setDed({ ...ded, kind: v })} options={[{ value: 'infraction', label: 'Infraction' }, { value: 'damage', label: 'Damage' }, { value: 'other', label: 'Other' }]} />
+          <Field label="What for?"><Input value={ded.reason} onChange={(e) => setDed({ ...ded, reason: e.target.value })} maxLength={200}
+            placeholder={ded.kind === 'infraction' ? 'Late three times this week' : ded.kind === 'damage' ? 'Broke two plates' : 'Shortage at closing, 22 Nov'} /></Field>
+          <Field label="Amount to deduct (₦)"><NumberInput value={ded.amount} onChange={(e) => setDed({ ...ded, amount: e.target.value })} /></Field>
+        </>) : null}
+      </Modal>
+
       <Modal open={!!run} onClose={() => setRun(null)} title={run ? `Pay run: ${monthLabel(run.period_month)}` : ''}
         footer={run?.status === 'draft' ? (<>
           <Button variant="secondary" onClick={deleteRun}>Delete</Button>
           <Select className="w-28" value={account} onChange={(e) => setAccount(e.target.value as Account)} aria-label="Pay from"><option value="bank">Bank</option><option value="cash">Cash</option></Select>
           <Button className="flex-1" busy={busy} onClick={approve}>Approve · {naira(totalNet)}</Button>
         </>) : undefined}>
-        {run?.status === 'draft' ? <p className="text-sm text-neutral-600">Adjust pay, bonus or deductions, then approve. Outstanding advances are recovered automatically. Daily staff default to 26 days; edit Pay for actual days worked.</p> : null}
+        {run?.status === 'draft' ? <p className="text-sm text-neutral-600">Adjust pay or bonus, then approve. Advances and deductions are taken automatically; anything that does not fit in this month&apos;s pay waits for next month. Daily staff default to 26 days; edit Pay for actual days worked.</p> : null}
         {lines.map((l) => (
           <Card key={l.id}>
-            <div className="flex items-center justify-between"><p className="font-semibold">{l.staff_name}</p><p className="tabular text-lg font-bold">{naira(l.net)}</p></div>
+            <div className="flex items-center justify-between"><p className="font-semibold">{l.staff_name}</p><div className="text-right"><p className="text-xs text-neutral-600">Balance to pay</p><p className="tabular text-lg font-bold">{naira(l.net)}</p></div></div>
             {run?.status === 'draft' ? (
-              <div className="mt-2 grid grid-cols-3 gap-2">
-                {(['gross', 'bonus', 'deductions'] as const).map((f) => (
-                  <Field key={f} label={f === 'gross' ? 'Pay' : f === 'bonus' ? 'Bonus' : 'Deductions'}>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                {(['gross', 'bonus'] as const).map((f) => (
+                  <Field key={f} label={f === 'gross' ? 'Pay' : 'Bonus'}>
                     <NumberInput key={l.id + f + l[f]} defaultValue={Number(l[f])} onBlur={(e) => editLine(l, f, e.target.value)} />
                   </Field>
                 ))}
               </div>
-            ) : <p className="tabular mt-1 text-sm text-neutral-600">Pay {naira(l.gross)} + bonus {naira(l.bonus)} − advances {naira(l.advances)} − deductions {naira(l.deductions)}</p>}
-            {run?.status === 'draft' && Number(l.advances) > 0 ? <p className="tabular mt-1 text-xs text-neutral-500">Advances to recover: {naira(l.advances)}</p> : null}
+            ) : null}
+            <PaySum line={l} />
             {run?.status === 'approved' ? <Button variant="secondary" size="sm" className="mt-2" onClick={() => { setSlip(l); setTimeout(() => window.print(), 100) }}>Print payslip</Button> : null}
           </Card>
         ))}
@@ -188,15 +239,35 @@ export default function PayrollPage() {
             <h2 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '10px' }}>Payslip: {monthLabel(run.period_month)}</h2>
             <p>Staff: <b>{slip.staff_name}</b></p>
             <p style={{ marginBottom: '10px' }}>Date paid: {run.pay_date ? dateOnly(run.pay_date) : ''} ({run.account === 'cash' ? 'cash' : 'bank transfer'})</p>
-            {[['Pay', slip.gross], ['Bonus', slip.bonus], ['Less: salary advances', -slip.advances], ['Less: other deductions', -slip.deductions]].map(([k, v]) => (
-              <div key={String(k)} style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #ccc', padding: '6px 0' }}><span>{k}</span><span>{naira(Number(v), true)}</span></div>
+            {([['Pay', slip.gross], ['Bonus', slip.bonus]] as [string, number][]).concat(
+              (slip.items ?? []).filter((i) => i.included).map((i) => [`Less: ${KIND[i.item].toLowerCase()}${i.reason ? ` (${i.reason})` : ''}, ${dateOnly(i.date)}`, -i.amount] as [string, number]),
+            ).map(([k, v], n) => (
+              <div key={n} style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #ccc', padding: '6px 0' }}><span>{k}</span><span>{naira(Number(v), true)}</span></div>
             ))}
-            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', fontWeight: 800, fontSize: '16px' }}><span>Net pay</span><span>{naira(slip.net, true)}</span></div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', fontWeight: 800, fontSize: '16px' }}><span>Balance paid</span><span>{naira(slip.net, true)}</span></div>
             <p style={{ marginTop: '30px' }}>Received by: ______________________ Date: ____________</p>
             <p style={{ marginTop: '24px', fontSize: '10px' }}>{POWERED_BY}. {SUPPORT_LINE}.</p>
           </div>
         </PrintArea>
       ) : null}
     </>
+  )
+}
+
+/** Pay + bonus, each advance and deduction taken, the balance to pay, and anything waiting for next month */
+function PaySum({ line }: { line: PayRunLine }) {
+  const items: PayItem[] = line.items ?? []
+  const taken = items.filter((i) => i.included)
+  const waiting = items.filter((i) => !i.included)
+  return (
+    <div className="tabular mt-2 space-y-0.5 text-sm">
+      <div className="flex justify-between"><span>Pay</span><span>{naira(line.gross)}</span></div>
+      {Number(line.bonus) ? <div className="flex justify-between"><span>Bonus</span><span>{naira(line.bonus)}</span></div> : null}
+      {taken.map((i) => (
+        <div key={i.id} className="flex justify-between gap-2 text-wrap"><span className="min-w-0 truncate">Less {KIND[i.item].toLowerCase()}{i.reason ? `: ${i.reason}` : ''}</span><span className="whitespace-nowrap">−{naira(i.amount)}</span></div>
+      ))}
+      <div className="flex justify-between border-t border-neutral-200 pt-1 font-bold"><span>Balance to pay</span><span>{naira(line.net)}</span></div>
+      {waiting.length ? <p className="text-xs text-amber-800">Waits for next month (more than this month&apos;s pay): {waiting.map((i) => `${KIND[i.item].toLowerCase()} ${naira(i.amount)}`).join(', ')}</p> : null}
+    </div>
   )
 }

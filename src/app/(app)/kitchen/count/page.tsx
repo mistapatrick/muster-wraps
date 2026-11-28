@@ -27,10 +27,10 @@ export default function KitchenCountPage() {
     let changed = 0
     try {
       for (const p of entered) {
-        const d = await q<number>(supabase().rpc('count_prepared', { p_recipe: p.id, p_counted: Number(counts[p.id]), p_note: 'End of day count' }))
+        const d = await q<number>(supabase().rpc('count_prepared', { p_recipe: p.id, p_counted: Number(counts[p.id]), p_note: 'Count corrected by the owner' }))
         if (Number(d) !== 0) changed++
       }
-      toast(changed ? `Saved. ${changed} item${changed === 1 ? '' : 's'} corrected; the admin will see the difference.` : 'Saved. Every count matched.')
+      toast(changed ? `Saved. ${changed} item${changed === 1 ? '' : 's'} corrected. The changes show in the Kitchen and Stock Report.` : 'Saved. Every count matched.')
       setCounts({}); reload()
     } catch (e) { toast(errorText(e) + ' Counts saved before this item are kept.', 'error'); reload() } finally { setBusy(false) }
   }
@@ -39,7 +39,7 @@ export default function KitchenCountPage() {
     <>
       <KitchenTabs />
       <div className="max-w-xl">
-        <PageTitle title="End of Day Count" hint="Count the food still good to sell tomorrow and the drinks still with the cashier. Leave a box empty to skip it. Anything thrown away goes under Spoiled first." />
+        <PageTitle title="Correct the Counts" hint="Owner only. Count what is really at the till and type it in; the app changes its number to match. Leave a box empty to skip it. Food for staff, waste or charity goes under Staff / waste / charity first." />
         <Loaded loading={loading} error={error} reload={reload}>
           {items.length ? (
             <div className="space-y-2">

@@ -34,6 +34,9 @@ export default function LoginPage() {
         return
       }
       localStorage.setItem('mw_last_active', String(Date.now()))
+      // Recorded in the Activity Log; a failure here never blocks signing in
+      try { await supabase().rpc('log_event', { p_action: 'sign_in' }) } catch { /* ignore */ }
+      try { sessionStorage.setItem('mw_depth', '0') } catch { /* ignore */ }
       window.location.href = '/'
     } catch {
       setError('No network. Check your connection and try again.')

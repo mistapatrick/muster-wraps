@@ -200,7 +200,8 @@ Do this for each person:
 | Admin | Mrs Jessica Yahaya |
 | Cashier | The person recording sales |
 | Storekeeper | The person managing the store |
-| Data Entry | The person entering menu, prices and expenses (can also do store and kitchen tasks) |
+| Data Entry | The person entering menu, prices and expenses (can also post food to the till) |
+| Store + Data Entry | Only if one person does both the store and data entry |
 | Kitchen | Each cook who records the food prepared and confirms what the store issues |
 
 Write down each email and password and hand them over privately.
@@ -264,8 +265,12 @@ A **new** Supabase project set up from the latest `01_schema.sql` already includ
 | 27 Nov 2026 | `06_update_kitchen_credit.sql` | Kitchen role; food prepared and counted down at the till; the till can be limited to what the kitchen prepared and drinks in stock; kitchen confirms store issues; multi-buy offers (2 for ₦500); credit sales to approved debtors with limits; debtors book with repayments, days running and days to clear; Kitchen and Stock Report; command to delete test data |
 | 27 Nov 2026 | `07_update_delete_items.sql` | Delete button on menu items, recipes and raw materials (admin, super admin, data entry). Anything with past sales, stock or kitchen records is hidden instead, so reports stay correct |
 | 27 Nov 2026 | `08_update_counter_only.sql` | The till always sells only what the kitchen has handed over (food and drinks), never below zero, no switch. Menu items not linked to food or a drink cannot be sold. Admin, super admin and data entry can view, remove a mistaken entry, reset to zero or delete on the kitchen screen. Any negative balance is set to zero |
+| 28 Nov 2026 | `09_update_roles_payroll.sql` | New role Store + Data Entry (Data Entry and Storekeeper stay separate); only the owner resets, corrects or writes off (staff, waste, charity) what is at the till; payroll deductions for infractions, damages and other, taken automatically with the balance worked out |
+| 28 Nov 2026 | `10_update_activity_log.sql` | Activity Log for the owner and Super Admin: every action with the person's role, sign-ins and sign-outs, food and drinks posted to the till; filter by period, person, role and area; summary per person; download |
 
-Run the update scripts **in order** (04, 05, 06, 07, then 08). If you ever run 04 again, run 05 to 08 again straight after it.
+Run the update scripts **in order** (04 to 10). If you ever run 04 again, run 05 to 10 again straight after it.
+
+**After installing 09:** Data Entry no longer does store work. If your Data Entry person also runs the store, change their role to **Store + Data Entry** in More > User Accounts.
 
 **After installing 08:** drinks and water reach the till the same way as food. The storekeeper issues them to the kitchen (**Stock > Issue**), and the kitchen records what it hands to the cashier on the **Food Ready** screen. Any menu item listed in red at the top of that screen ("Menu items the till cannot sell") needs **Made from** set in **Menu and Prices**, or deleting.
 
@@ -324,7 +329,7 @@ Nothing in this section is needed to install or use the app.
 
 **Stack:** Next.js 15 (App Router), TypeScript, Tailwind CSS 4, Supabase (Postgres and Auth).
 
-**Roles:** Super Admin, Admin, Cashier, Storekeeper, Data Entry (which can also do every storekeeper and kitchen task), Kitchen.
+**Roles:** Super Admin, Admin, Cashier, Storekeeper, Data Entry (records and kitchen posting), Store + Data Entry (both jobs, for when one person covers them), Kitchen.
 All but the Cashier are signed out after 15 minutes idle.
 
 | Area | Where |
@@ -336,7 +341,9 @@ All but the Cashier are signed out after 15 minutes idle.
 | Update 2: safe retries, for databases set up before 17 Nov 2026 | `supabase/05_update_safe_retries.sql` (generated from `01_schema.sql`) |
 | Update 3: kitchen, availability, offers, credit and debtors, for databases set up before 27 Nov 2026 | `supabase/06_update_kitchen_credit.sql` (frozen as shipped) |
 | Update 4: deleting menu items, recipes and raw materials | `supabase/07_update_delete_items.sql` (frozen as shipped) |
-| Update 5: the till sells only what the kitchen handed over | `supabase/08_update_counter_only.sql` (built from `01_schema.sql`) |
+| Update 5: the till sells only what the kitchen handed over | `supabase/08_update_counter_only.sql` (frozen as shipped) |
+| Update 6: Store + Data Entry role, owner-only kitchen corrections, payroll deductions | `supabase/09_update_roles_payroll.sql` (frozen as shipped) |
+| Update 7: Activity Log | `supabase/10_update_activity_log.sql` (built from `01_schema.sql`) |
 | Delete test data, keep setup | `supabase/90_delete_test_data.sql` calls `private.delete_test_data()`, which the app cannot reach |
 | Safe-retry references in the app | `src/lib/ref.ts` |
 | Support line text and number | `src/lib/brand.ts` |
@@ -386,7 +393,7 @@ pg_dump "CONNECTION-STRING" --schema=public --no-owner -Fc -f muster-backup-$(da
 | Update 3 (27 Nov 2026) | Kitchen role sees no prices or costs; ready portions and debtor balances cannot be typed in, only changed by guarded functions; credit limit checked inside the sale with the debtor row locked; recording food, write-offs, repayments and new debtors use the same safe-retry references; the kitchen cannot confirm an issue it made itself; the delete-test-data function is in the private schema, unreachable from the app, and needs an exact phrase | Tested |
 | Remaining, low | Text fields refuse `<` and `>` in the browser only. This is extra; the real protection is React's escaping. Any future export (CSV, email) must escape text too | Accepted |
 
-**Tested:** the database on PostgreSQL 16 as each of the six roles (115 checks), on a fresh install and on an old install upgraded with 04 to 08 (06, 07 and 08 run twice); a clean install and production build
+**Tested:** the database on PostgreSQL 16 as each of the six roles (143 checks), on a fresh install and on an old install upgraded with 04 to 10 (06 to 10 run twice); a clean install and production build
 from the zip; every screen opened in Chrome at phone and desktop size against recorded data.
 **Not yet tested:** the app against a live Supabase project, and the click-by-click steps on the Supabase,
 GitHub and Vercel websites. Part E is that test.

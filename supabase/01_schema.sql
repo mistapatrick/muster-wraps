@@ -8,7 +8,7 @@ begin;
 create schema if not exists private;
 
 -- ---------- Types ----------------------------------------------------
-create type public.app_role as enum ('super_admin','admin','cashier','storekeeper','data_entry','kitchen');
+create type public.app_role as enum ('super_admin','admin','cashier','storekeeper','data_entry','kitchen','store_data');
 create type public.material_kind as enum ('ingredient','consumable','resale');
 create type public.line_kind as enum ('material','recipe','gas','fixed');
 create type public.movement_type as enum ('opening','receive','issue','sale','adjust','void_return');
@@ -47,15 +47,16 @@ language sql stable security definer set search_path = public as $$
 $$;
 create function public.is_admin() returns boolean language sql stable as $$
   select coalesce(public.my_role() in ('super_admin','admin'), false) $$;
+-- store_data = one person doing both data entry and the store, when the restaurant has no one for each
 create function public.is_office() returns boolean language sql stable as $$
-  select coalesce(public.my_role() in ('super_admin','admin','data_entry'), false) $$;
+  select coalesce(public.my_role()::text in ('super_admin','admin','data_entry','store_data'), false) $$;
 create function public.is_store() returns boolean language sql stable as $$
-  select coalesce(public.my_role() in ('super_admin','admin','storekeeper','data_entry'), false) $$;
+  select coalesce(public.my_role()::text in ('super_admin','admin','storekeeper','store_data'), false) $$;
 create function public.is_till() returns boolean language sql stable as $$
   select coalesce(public.my_role() in ('super_admin','admin','cashier'), false) $$;
 -- Kitchen work (recording food prepared): the cooks, data entry, the admin and the super admin.
 create function public.is_kitchen() returns boolean language sql stable as $$
-  select coalesce(public.my_role()::text in ('super_admin','admin','data_entry','kitchen'), false) $$;
+  select coalesce(public.my_role()::text in ('super_admin','admin','data_entry','store_data','kitchen'), false) $$;
 
 create function private.local_date(ts timestamptz) returns date
 language sql immutable as $$ select (ts at time zone 'Africa/Lagos')::date $$;
@@ -574,12 +575,12 @@ begin
   return v_ready;
 end $$;
 
--- Food or drinks that spoiled, broke, or were given out. A reason is required.
+-- The owner marks food or drinks as eaten by staff, wasted, given to charity, and so on. A reason is required.
 create function public.write_off_prepared(p_recipe uuid, p_qty numeric, p_reason text, p_ref uuid default null)
 returns numeric language plpgsql security definer set search_path = public as $$
 declare v_prev jsonb; v_ready numeric;
 begin
-  if not public.is_kitchen() then raise exception 'Not allowed'; end if;
+  if not public.is_admin() then raise exception 'Only the owner can mark food or drinks as staff meal, waste or charity'; end if;
   v_prev := private.claim_request(p_ref, 'write_off_prepared');
   if v_prev is not null then return (v_prev->>'ready')::numeric; end if;
   if char_length(trim(coalesce(p_reason, ''))) < 3 then raise exception 'Give a reason, for example: spoiled, staff meal'; end if;
@@ -589,12 +590,12 @@ begin
   return v_ready;
 end $$;
 
--- Count: sets the balance to what is really there (zero resets it). A repeat changes nothing.
+-- The owner sets the balance to what is really there (zero resets it). A repeat changes nothing.
 create function public.count_prepared(p_recipe uuid, p_counted numeric, p_note text default '')
 returns numeric language plpgsql security definer set search_path = public as $$
 declare v_now numeric; v_diff numeric;
 begin
-  if not public.is_kitchen() then raise exception 'Not allowed'; end if;
+  if not public.is_admin() then raise exception 'Only the owner can reset or correct what is at the till'; end if;
   if p_counted is null or p_counted < 0 or p_counted > 100000 then raise exception 'Enter a valid count'; end if;
   perform 1 from public.recipes where id = p_recipe for update;
   perform 1 from public.materials where id = p_recipe for update;
@@ -606,12 +607,12 @@ begin
   return v_diff;
 end $$;
 
--- An entry typed by mistake: the admin, super admin or data entry removes it. Refused if the food has already been sold.
+-- An entry typed by mistake: the owner removes it. Refused if the food has already been sold.
 create function public.undo_production(p_movement bigint)
 returns numeric language plpgsql security definer set search_path = public as $$
 declare mv public.prepared_movements; v_ready numeric; v_id uuid;
 begin
-  if not public.is_office() then raise exception 'Only the admin or data entry can remove an entry'; end if;
+  if not public.is_admin() then raise exception 'Only the owner can remove an entry'; end if;
   select * into mv from public.prepared_movements where id = p_movement and type = 'produce' for update;
   if not found then return null; end if;   -- already removed
   v_id := coalesce(mv.recipe_id, mv.material_id);
@@ -1253,6 +1254,60 @@ create table public.pay_run_lines (
   unique (run_id, staff_id)
 );
 
+
+
+
+
+-- Deductions the owner records against a staff member: infractions, damages and anything else.
+-- Each is taken from the next pay run automatically, oldest first, never more than the month's pay.
+create table public.staff_deductions (
+  client_ref uuid unique,
+  id uuid primary key default gen_random_uuid(),
+  staff_id uuid not null references public.staff(id) on delete restrict,
+  deduction_date date not null default ((now() at time zone 'Africa/Lagos')::date),
+  kind text not null check (kind in ('infraction','damage','other')),
+  reason text not null check (char_length(trim(reason)) between 3 and 200),
+  amount numeric(12,2) not null check (amount > 0),
+  recovered_run uuid references public.pay_runs(id),
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now()
+);
+create index staff_deductions_staff on public.staff_deductions (staff_id) where recovered_run is null;
+
+-- Every advance and deduction a pay run takes, or would take. Advances come first, then deductions, in the order recorded.
+-- An item is included while the running total stays within that person's pay plus bonus; the rest waits for next month.
+create function private.pay_items(p_run uuid, p_upto date)
+returns table (staff_id uuid, item_id uuid, item text, item_date date, amount numeric, reason text, included boolean)
+language sql stable security definer set search_path = public as $$
+  with r as (select * from public.pay_runs where id = p_run),
+  lines as (select l.staff_id, l.gross + l.bonus as pay from public.pay_run_lines l where l.run_id = p_run),
+  items as (
+    select a.staff_id, a.id, 'advance'::text as item, a.advance_date as d, a.amount, ''::text as reason, a.recovered_run, 0 as ord, a.created_at as at
+      from public.salary_advances a
+    union all
+    select x.staff_id, x.id, x.kind, x.deduction_date, x.amount, x.reason, x.recovered_run, 1, x.created_at
+      from public.staff_deductions x),
+  cand as (
+    select i.*, l.pay, r.status
+      from items i join lines l on l.staff_id = i.staff_id cross join r
+     where (r.status = 'approved' and i.recovered_run = r.id)
+        or (r.status = 'draft' and i.recovered_run is null and i.d <= p_upto))
+  select c.staff_id, c.id, c.item, c.d, c.amount, c.reason,
+         c.status = 'approved' or sum(c.amount) over (partition by c.staff_id order by c.ord, c.d, c.at, c.id) <= c.pay
+    from cand c
+$$;
+
+-- Recalculates a draft run's advances and deductions from the records
+create function private.refresh_pay_run(p_run uuid, p_upto date)
+returns void language sql security definer set search_path = public as $$
+  update public.pay_run_lines l
+     set advances = coalesce((select sum(p.amount) from private.pay_items(p_run, p_upto) p
+                               where p.staff_id = l.staff_id and p.included and p.item = 'advance'), 0),
+         deductions = coalesce((select sum(p.amount) from private.pay_items(p_run, p_upto) p
+                                 where p.staff_id = l.staff_id and p.included and p.item <> 'advance'), 0)
+   where l.run_id = p_run and exists (select 1 from public.pay_runs r where r.id = p_run and r.status = 'draft')
+$$;
+
 create function public.create_pay_run(p_month date)
 returns uuid language plpgsql security definer set search_path = public as $$
 declare v_run uuid; v_month date := date_trunc('month', p_month)::date;
@@ -1262,17 +1317,32 @@ begin
     raise exception 'A pay run for that month already exists';
   end if;
   insert into public.pay_runs (period_month) values (v_month) returning id into v_run;
-  insert into public.pay_run_lines (run_id, staff_id, staff_name, days_worked, gross, advances)
-  select v_run, s.id, s.name, 26,
-         case s.pay_type when 'monthly' then s.rate else s.rate * 26 end,
-         coalesce((select sum(a.amount) from public.salary_advances a where a.staff_id = s.id and a.recovered_run is null), 0)
+  insert into public.pay_run_lines (run_id, staff_id, staff_name, days_worked, gross)
+  select v_run, s.id, s.name, 26, case s.pay_type when 'monthly' then s.rate else s.rate * 26 end
   from public.staff s where s.active;
+  perform private.refresh_pay_run(v_run, private.today());
   return v_run;
+end $$;
+
+-- A pay run with each person's advances and deductions itemised, what is carried to next month, and the balance to pay
+create function public.pay_run_detail(p_run uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  perform private.refresh_pay_run(p_run, private.today());
+  return coalesce((select jsonb_agg(to_jsonb(l) || jsonb_build_object(
+      'items', coalesce((select jsonb_agg(jsonb_build_object('id', p.item_id, 'item', p.item, 'date', p.item_date, 'amount', p.amount,
+                  'reason', p.reason, 'included', p.included) order by p.included desc, p.item_date)
+                  from private.pay_items(p_run, private.today()) p where p.staff_id = l.staff_id), '[]'::jsonb),
+      'carried', coalesce((select sum(p.amount) from private.pay_items(p_run, private.today()) p
+                            where p.staff_id = l.staff_id and not p.included), 0))
+      order by l.staff_name)
+    from public.pay_run_lines l where l.run_id = p_run), '[]'::jsonb);
 end $$;
 
 create function public.approve_pay_run(p_run uuid, p_account public.money_account, p_pay_date date default null)
 returns void language plpgsql security definer set search_path = public as $$
-declare v_date date := coalesce(p_pay_date, private.today());
+declare v_date date := coalesce(p_pay_date, private.today()); v_take uuid[];
 begin
   if not public.is_admin() then raise exception 'Not allowed'; end if;
   perform 1 from public.pay_runs where id = p_run and status = 'draft' for update;
@@ -1281,15 +1351,14 @@ begin
     if found then return; end if; -- already approved: nothing to do
     raise exception 'Pay run not found';
   end if;
-  -- Recover every outstanding advance dated on or before the pay date
-  update public.salary_advances a set recovered_run = p_run
-   where a.recovered_run is null and a.advance_date <= v_date
-     and a.staff_id in (select staff_id from public.pay_run_lines where run_id = p_run);
-  update public.pay_run_lines l set advances = coalesce(
-    (select sum(a.amount) from public.salary_advances a where a.recovered_run = p_run and a.staff_id = l.staff_id), 0)
-   where l.run_id = p_run;
+  -- Take every advance and deduction that fits in each person's pay; the rest waits for next month
+  perform private.refresh_pay_run(p_run, v_date);
+  -- Decide every item at once, before marking any, so marking one cannot change what fits
+  select coalesce(array_agg(item_id), '{}') into v_take from private.pay_items(p_run, v_date) where included;
+  update public.salary_advances set recovered_run = p_run where id = any(v_take);
+  update public.staff_deductions set recovered_run = p_run where id = any(v_take);
   if exists (select 1 from public.pay_run_lines where run_id = p_run and net < 0) then
-    raise exception 'A staff member has advances and deductions above their pay. Reduce the deduction or add a bonus.';
+    raise exception 'A staff member has advances and deductions above their pay.';
   end if;
   update public.pay_runs set status = 'approved', pay_date = v_date, account = p_account where id = p_run;
 end $$;
@@ -1299,12 +1368,14 @@ create table public.audit_log (
   id bigint generated always as identity primary key,
   at timestamptz not null default now(),
   user_id uuid,
+  actor_role text,            -- the person's role when they did it
   action text not null,
   entity text not null,
   entity_id text,
   details jsonb
 );
 create index on public.audit_log (at desc);
+create index audit_log_user_at on public.audit_log (user_id, at desc);
 
 create function private.audit() returns trigger
 language plpgsql security definer set search_path = public as $$
@@ -1317,8 +1388,8 @@ begin
     where n.value is distinct from o.value and n.key not in ('stock_qty','avg_cost','ready_qty');
     if v_old is null then return new; end if;
   end if;
-  insert into public.audit_log (user_id, action, entity, entity_id, details)
-  values (auth.uid(), lower(tg_op), tg_table_name, v_row->>'id',
+  insert into public.audit_log (user_id, actor_role, action, entity, entity_id, details)
+  values (auth.uid(), public.my_role()::text, lower(tg_op), tg_table_name, v_row->>'id',
           case tg_op when 'UPDATE' then v_old else v_row - 'stock_qty' - 'avg_cost' - 'ready_qty' end);
   return coalesce(new, old);
 end $$;
@@ -1327,7 +1398,7 @@ do $$
 declare t text;
 begin
   foreach t in array array['profiles','settings','fixed_costs','materials','gas_settings','recipes','recipe_lines',
-    'menu_items','menu_item_components','expenses','capital_entries','staff','salary_advances','pay_runs',
+    'menu_items','menu_item_components','expenses','capital_entries','staff','salary_advances','staff_deductions','pay_runs',
     'pay_run_lines','sales','shifts','stock_movements','issue_batches','debtors','debt_repayments'] loop
     execute format('create trigger audit_%1$s after insert or update or delete on public.%1$I for each row execute function private.audit()', t);
   end loop;
@@ -1823,6 +1894,12 @@ begin
       'food_sales', (select coalesce(sum(l.line_total), 0) from public.sale_lines l join public.sales s on s.id = l.sale_id
                       where s.status <> 'void' and private.local_date(s.created_at) between p_from and p_to
                         and exists (select 1 from public.menu_item_components c where c.menu_item_id = l.menu_item_id and c.recipe_id is not null)),
+      'written_off_reasons', (select coalesce(jsonb_agg(jsonb_build_object('reason', reason, 'value', value) order by value desc), '[]'::jsonb) from (
+          select pm.note as reason, round(sum(-pm.quantity * case when pm.recipe_id is not null then private.recipe_unit_cost(pm.recipe_id)
+                                                                 else private.unit_cost_now(pm.material_id) end), 2) as value
+            from public.prepared_movements pm
+           where pm.type = 'write_off' and private.local_date(pm.created_at) between p_from and p_to
+           group by pm.note) w),
       'issues_pending', (select count(*) from public.issue_batches where status = 'pending' and private.local_date(issued_at) <= p_to),
       'issues_disputed', (select count(*) from public.issue_batches where status = 'disputed' and private.local_date(issued_at) between p_from and p_to)));
 end $$;
@@ -1837,7 +1914,7 @@ begin
     raise exception 'Nothing deleted. Type the words DELETE ALL TEST DATA exactly, in capitals, between the quotes.';
   end if;
   truncate table public.prepared_movements, public.stock_movements, public.issue_batches, public.sale_lines,
-    public.debt_repayments, public.sales, public.shifts, public.debtors, public.expenses, public.salary_advances,
+    public.debt_repayments, public.sales, public.shifts, public.debtors, public.expenses, public.salary_advances, public.staff_deductions,
     public.pay_run_lines, public.pay_runs, public.capital_entries, public.request_log restart identity;
   update public.materials set stock_qty = 0, avg_cost = 0, ready_qty = 0 where stock_qty <> 0 or avg_cost <> 0 or ready_qty <> 0;
   update public.recipes set ready_qty = 0 where ready_qty <> 0;
@@ -1848,6 +1925,32 @@ end $$;
 
 create trigger audit_prepared_removed after delete on public.prepared_movements
   for each row execute function private.audit();
+-- Food and drinks posted to the till, write-offs and count corrections (each sale is already logged as a sale)
+create trigger audit_prepared_added after insert on public.prepared_movements
+  for each row when (new.type in ('produce','write_off','count')) execute function private.audit();
+
+-- Sign-ins and sign-outs, recorded by the app for the person signed in
+create function public.log_event(p_action text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then return; end if;
+  if p_action not in ('sign_in','sign_out','idle_sign_out') then raise exception 'Unknown event'; end if;
+  insert into public.audit_log (user_id, actor_role, action, entity) values (auth.uid(), public.my_role()::text, p_action, 'session');
+end $$;
+
+-- How much each person did in a period, for the top of the Activity Log. Owner and Super Admin only.
+create function public.audit_summary(p_from date, p_to date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  return coalesce((select jsonb_agg(to_jsonb(x) order by x.actions desc) from (
+    select a.user_id, coalesce(p.full_name, 'Database (no login)') as name, coalesce(p.role::text, max(a.actor_role)) as role,
+           count(*) as actions, max(a.at) as last_at,
+           max(a.at) filter (where a.action = 'sign_in') as last_sign_in
+      from public.audit_log a left join public.profiles p on p.id = a.user_id
+     where a.at >= (p_from::timestamp at time zone 'Africa/Lagos') and a.at < ((p_to + 1)::timestamp at time zone 'Africa/Lagos')
+     group by a.user_id, p.full_name, p.role) x), '[]'::jsonb);
+end $$;
 
 -- ---------- Row-level security ----------------------------------------
 do $$
@@ -1895,6 +1998,9 @@ create policy staff_all on public.staff for all to authenticated using (public.i
 create policy advances_read on public.salary_advances for select to authenticated using (public.is_admin());
 create policy advances_insert on public.salary_advances for insert to authenticated with check (public.is_admin() and recovered_run is null);
 create policy advances_delete on public.salary_advances for delete to authenticated using (public.is_admin() and recovered_run is null);
+create policy deductions_read on public.staff_deductions for select to authenticated using (public.is_admin());
+create policy deductions_insert on public.staff_deductions for insert to authenticated with check (public.is_admin() and recovered_run is null);
+create policy deductions_delete on public.staff_deductions for delete to authenticated using (public.is_admin() and recovered_run is null);
 create policy runs_read on public.pay_runs for select to authenticated using (public.is_admin());
 create policy runs_delete on public.pay_runs for delete to authenticated using (public.is_admin() and status = 'draft');
 create policy run_lines_read on public.pay_run_lines for select to authenticated using (public.is_admin());
@@ -1942,7 +2048,9 @@ grant update (name, phone, credit_limit, note, active) on public.debtors to auth
 grant select (id, sale_id, menu_item_id, name, quantity, unit_price, line_total, discount) on public.sale_lines to authenticated;
 grant insert (staff_id, advance_date, amount, account, client_ref), delete on public.salary_advances to authenticated;
 grant delete on public.pay_runs to authenticated;
-grant update (days_worked, gross, bonus, deductions) on public.pay_run_lines to authenticated;
+grant update (days_worked, gross, bonus) on public.pay_run_lines to authenticated;
+grant select, delete on public.staff_deductions to authenticated;
+grant insert (client_ref, staff_id, deduction_date, kind, reason, amount) on public.staff_deductions to authenticated;
 grant execute on all functions in schema public to authenticated;
 
 commit;

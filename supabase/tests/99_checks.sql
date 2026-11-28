@@ -3,9 +3,9 @@
 insert into auth.users (id, email) values
  ('00000000-0000-0000-0000-000000000001','dev'),('00000000-0000-0000-0000-000000000002','admin'),
  ('00000000-0000-0000-0000-000000000003','cashier'),('00000000-0000-0000-0000-000000000004','store'),
- ('00000000-0000-0000-0000-000000000005','entry');
+ ('00000000-0000-0000-0000-000000000005','entry'),('00000000-0000-0000-0000-000000000007','storedata');
 update public.profiles set active = true, role = case right(id::text,1)
-  when '1' then 'super_admin' when '2' then 'admin' when '3' then 'cashier' when '4' then 'storekeeper' else 'data_entry' end::app_role,
+  when '1' then 'super_admin' when '2' then 'admin' when '3' then 'cashier' when '4' then 'storekeeper' when '7' then 'store_data' else 'data_entry' end::app_role,
   full_name = 'User ' || right(id::text,1);
 -- The older checks below sell without cooking first, so the kitchen rule starts switched off.
 update public.settings set sell_only_prepared = false;
@@ -82,14 +82,20 @@ select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000002'
 select close_shift(9800, 9800) as admin_closes_own;
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000003',false);
 
-\echo '== DATA ENTRY (also store) =='
+\echo '== DATA ENTRY (records only), STORE + DATA ENTRY (both) =='
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000005',false);
 update menu_items set price = 1200 where name = 'Jollof Rice';
 update materials set purchase_price = 70000 where name = 'Flour';
 insert into expenses (category, description, amount, account) values ('Fuel','Generator',5000,'cash');
 insert into expenses (expense_date, category, amount, account, covers_from, covers_to)
   values (current_date, 'Rent', 1500000, 'bank', current_date, current_date + 364);
+do $$ begin perform receive_stock((select id from materials where name='Flour'), 1, 70000, 'cash', 'Market'); raise exception 'FAIL';
+exception when others then if sqlerrm like 'FAIL%' then raise; end if; raise notice 'ok: data entry no longer does store work (separate role)'; end $$;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000007',false);
 select receive_stock((select id from stock_levels where name='Flour'), 1, 70000, 'cash', 'Market');
+do $$ begin if (select count(*) from expenses) < 2 then raise exception 'FAIL: store_data cannot see expenses'; end if;
+  raise notice 'ok: store + data entry account receives stock and sees the records'; end $$;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000005',false);
 do $$ begin perform dashboard(); raise exception 'FAIL'; exception when others then if sqlerrm like 'FAIL%' then raise; end if; raise notice 'ok: data entry blocked from dashboard'; end $$;
 select count(*) as data_entry_sees_staff_0 from staff;
 
@@ -242,9 +248,9 @@ select pg_temp.fails($$select confirm_issue((select id from issue_batches where 
 select confirm_issue((select id from issue_batches where note='Sugar for pastry'), false, 'Only 80 g arrived');
 select pg_temp.fails($$select confirm_issue((select id from issue_batches where note='Sugar for pastry'), true)$$, 'cannot flip a reported shortfall');
 select pg_temp.ok((select status from issue_batches where note='Lunch rice') = 'confirmed', 'rice issue confirmed by the kitchen');
-select pg_temp.as_user(5);
+select pg_temp.as_user(7);
 select issue_stock(jsonb_build_array(jsonb_build_object('material_id',(select id from stock_levels where name='Rice'),'quantity',100)), 'Own issue');
-select pg_temp.fails($$select confirm_issue((select id from issue_batches where note='Own issue'), true)$$, 'data entry cannot confirm an issue they made themselves');
+select pg_temp.fails($$select confirm_issue((select id from issue_batches where note='Own issue'), true)$$, 'store + data entry cannot confirm an issue they made themselves');
 
 \echo '-- Kitchen records what it prepared'
 select pg_temp.as_user(6);
@@ -330,6 +336,11 @@ select pg_temp.ok((select (x->>'days_running')::int from jsonb_array_elements(de
 select decide_void((select id from sales where total = 2400 and payment_method = 'cash' order by created_at desc limit 1), true);
 select pg_temp.ok(pg_temp.ready('Jollof Rice') = 3, 'voided Jollof back in the kitchen balance', pg_temp.ready('Jollof Rice')::text);
 select pg_temp.as_user(6);
+select pg_temp.fails($$select write_off_prepared(pg_temp.rid('Egusi Soup'), 1, 'Staff meal')$$, 'a cook cannot write off', 'Only the owner%');
+select pg_temp.fails($$select count_prepared(pg_temp.rid('Semo'), 8)$$, 'a cook cannot reset or correct', 'Only the owner%');
+select pg_temp.as_user(5);
+select pg_temp.fails($$select write_off_prepared(pg_temp.rid('Egusi Soup'), 1, 'Staff meal')$$, 'data entry cannot write off', 'Only the owner%');
+select pg_temp.as_user(2);
 select pg_temp.fails($$select write_off_prepared(pg_temp.rid('Egusi Soup'), 1, '')$$, 'write-off needs a reason');
 select pg_temp.fails($$select write_off_prepared(pg_temp.rid('Egusi Soup'), 9, 'spoiled')$$, 'cannot write off more than ready');
 select write_off_prepared(pg_temp.rid('Egusi Soup'), 1, 'Spilled');
@@ -370,8 +381,8 @@ reset role;
 set role authenticated;
 select pg_temp.as_user(2);
 select set_sell_only_prepared(false);
-select pg_temp.as_user(6);
 select count_prepared(pg_temp.rid('Meat Pie'), 0, 'start');
+select pg_temp.as_user(6);
 select record_production(pg_temp.rid('Meat Pie'), 2);
 select pg_temp.as_user(3);
 select open_shift(0) where not exists (select 1 from shifts where closed_at is null and cashier_id = auth.uid());
@@ -408,8 +419,10 @@ select pg_temp.fails($$select create_sale(pg_temp.cart('Bottle Coke', 10), 'cash
 \echo '-- Removing a wrong entry, and reset'
 select pg_temp.as_user(6);
 select record_production(pg_temp.rid('Meat Pie'), 50, 'typed 50 instead of 5');
-select pg_temp.fails($$select undo_production((select max(id) from prepared_movements where type='produce'))$$, 'a cook cannot remove an entry', 'Only the admin or data entry%');
+select pg_temp.fails($$select undo_production((select max(id) from prepared_movements where type='produce'))$$, 'a cook cannot remove an entry', 'Only the owner%');
 select pg_temp.as_user(5);
+select pg_temp.fails($$select undo_production((select max(id) from prepared_movements where type='produce'))$$, 'data entry cannot remove an entry', 'Only the owner%');
+select pg_temp.as_user(2);
 select pg_temp.ok(jsonb_array_length(recent_production(pg_temp.rid('Meat Pie'))) >= 2, 'recent entries listed for checking');
 select undo_production((select (x->>'id')::bigint from jsonb_array_elements(recent_production(pg_temp.rid('Meat Pie'))) x where x->>'note' = 'typed 50 instead of 5'));
 select pg_temp.ok(pg_temp.ready('Meat Pie') = 2, 'wrong entry removed, back to 2');
@@ -418,7 +431,7 @@ select pg_temp.ok(exists (select 1 from public.audit_log where entity = 'prepare
 set role authenticated;
 select pg_temp.as_user(3);
 select create_sale(pg_temp.cart('Meat Pie', 1), 'cash', 1000) ->> 'total';
-select pg_temp.as_user(5);
+select pg_temp.as_user(2);
 select pg_temp.fails($$select undo_production((select (x->>'id')::bigint from jsonb_array_elements(recent_production(pg_temp.rid('Meat Pie'))) x order by x->>'at' desc limit 1))$$,
   'cannot remove an entry once some was sold', '%already been sold%');
 select pg_temp.as_user(2);
@@ -428,6 +441,47 @@ select pg_temp.fails($$select count_prepared(pg_temp.rid('Meat Pie'), -1)$$, 'ne
 select pg_temp.fails($$select write_off_prepared(pg_temp.rid('Meat Pie'), 1, 'spoiled')$$, 'cannot write off below zero', 'Not enough Meat Pie ready: 0 left%');
 reset role;
 select pg_temp.fails($$update public.recipes set ready_qty = -1 where name = 'Meat Pie'$$, 'the database itself refuses a negative balance', '%ready_qty_check%');
+
+\echo '== PAYROLL: DEDUCTIONS FOR INFRACTIONS, DAMAGES AND ADVANCES =='
+set role authenticated;
+select pg_temp.as_user(5);
+reset role;
+create function pg_temp.sid(p text) returns uuid language sql security definer as $$ select id from public.staff where name = p $$;
+set role authenticated;
+select pg_temp.as_user(5);
+select pg_temp.fails($$insert into staff_deductions (staff_id, kind, reason, amount) values (pg_temp.sid('Amina'), 'damage', 'Broke plates', 5000)$$, 'data entry cannot add a deduction', '%row-level security%');
+select pg_temp.as_user(2);
+insert into salary_advances (staff_id, amount, account) select id, 10000, 'cash' from staff where name='Amina';
+insert into staff_deductions (staff_id, kind, reason, amount, client_ref) select id, 'infraction', 'Late three times', 2000, 'dddddddd-0000-4000-8000-000000000001' from staff where name='Amina' on conflict (client_ref) do nothing;
+insert into staff_deductions (staff_id, kind, reason, amount, client_ref) select id, 'infraction', 'Late three times', 2000, 'dddddddd-0000-4000-8000-000000000001' from staff where name='Amina' on conflict (client_ref) do nothing;
+insert into staff_deductions (staff_id, kind, reason, amount) select id, 'damage', 'Broke a plate set', 5000 from staff where name='Amina';
+select pg_temp.fails($$insert into staff_deductions (staff_id, kind, reason, amount) select id, 'damage', '', 500 from staff where name='Amina'$$, 'a deduction needs a reason');
+select create_pay_run((current_date + interval '1 month')::date) as run2 \gset
+select pay_run_detail(:'run2') as det \gset
+select pg_temp.ok((select (x->>'advances')::numeric = 11000 and (x->>'deductions')::numeric = 7000 and (x->>'net')::numeric = 22000
+  and jsonb_array_length(x->'items') = 4 and (x->>'carried')::numeric = 0
+  from jsonb_array_elements(:'det'::jsonb) x where x->>'staff_name' = 'Amina'),
+  'Amina: 40,000 pay - 11,000 advances - 2,000 lateness - 5,000 damage = 22,000 to pay (retry saved once)');
+insert into staff_deductions (staff_id, kind, reason, amount) select id, 'damage', 'Dropped the blender', 30000 from staff where name='Amina';
+select pay_run_detail(:'run2') as det \gset
+select pg_temp.ok((select (x->>'net')::numeric = 22000 and (x->>'carried')::numeric = 30000
+  from jsonb_array_elements(:'det'::jsonb) x where x->>'staff_name' = 'Amina'),
+  'a deduction bigger than what is left of the pay waits for next month; pay never goes below zero');
+update pay_run_lines set bonus = 10000 where run_id = :'run2' and staff_name = 'Amina';
+select pay_run_detail(:'run2') as det \gset
+select pg_temp.ok((select (x->>'net')::numeric = 2000 and (x->>'carried')::numeric = 0
+  from jsonb_array_elements(:'det'::jsonb) x where x->>'staff_name' = 'Amina'),
+  'with a 10,000 bonus the blender now fits: 50,000 - 48,000 = 2,000 to pay');
+update pay_run_lines set bonus = 0 where run_id = :'run2' and staff_name = 'Amina';
+select pg_temp.fails($$update pay_run_lines set deductions = 0 where staff_name = 'Amina'$$, 'deductions cannot be typed over', '%permission%');
+select approve_pay_run(:'run2', 'cash');
+select pg_temp.ok((select count(*) from staff_deductions where recovered_run = :'run2') = 2
+  and (select recovered_run is null from staff_deductions where reason = 'Dropped the blender'), 'approved: lateness and plates taken, blender still owed for next month');
+select pg_temp.ok((select net from pay_run_lines where run_id = :'run2' and staff_name = 'Amina') = 22000, 'approved balance paid to Amina: 22,000');
+delete from staff_deductions where reason = 'Late three times';
+select pg_temp.ok((select count(*) from staff_deductions where reason = 'Late three times') = 1, 'a deduction already taken cannot be deleted');
+select pg_temp.ok((financial_position(current_date + 40)->>'difference')::numeric = 0, 'statements still balance after deductions');
+reset role;
 
 \echo '== DELETING MENU ITEMS, RECIPES AND RAW MATERIALS =='
 set role authenticated;
@@ -444,9 +498,9 @@ select pg_temp.ok(not exists (select 1 from menu_items where name='Moi Moi'), 'M
 select pg_temp.fails($$select delete_item('recipe', pg_temp.rid('Egusi Soup'))$$, 'recipe used by menu items refused', '%used by the menu item(s): Egusi + %');
 select pg_temp.fails($$select delete_item('recipe', pg_temp.rid('Meat Stock'))$$, 'sub-recipe in use refused', '%used inside the recipe(s)%');
 select pg_temp.ok(delete_item('recipe', pg_temp.rid('Moi Moi'))->>'result' = 'deleted', 'recipe no longer on the menu and never cooked: deleted');
-select pg_temp.fails($$select delete_item('material', (select id from stock_levels where name='Rice'))$$, 'material in recipes refused', '%used in the recipe(s)%');
+select pg_temp.fails($$select delete_item('material', (select id from materials where name='Rice'))$$, 'material in recipes refused', '%used in the recipe(s)%');
 insert into materials (name, base_unit, purchase_unit, units_per_purchase, purchase_price, kind) values ('Test Spice', 'g', 'Pack', 100, 500, 'ingredient');
-select pg_temp.ok(delete_item('material', (select id from stock_levels where name='Test Spice'))->>'result' = 'deleted', 'unused material deleted');
+select pg_temp.ok(delete_item('material', (select id from materials where name='Test Spice'))->>'result' = 'deleted', 'unused material deleted');
 select delete_item('menu', (select id from menu_items where name='Bottle Coke')) ->> 'message' as coke;
 update menu_items set active = true where name = 'Bottle Coke';
 reset role;
@@ -454,8 +508,34 @@ delete from public.menu_item_components where material_id = (select id from publ
 update public.materials set stock_qty = 0, ready_qty = 0 where name = 'Bottle Coke';
 set role authenticated;
 select pg_temp.as_user(5);
-select pg_temp.ok(delete_item('material', (select id from stock_levels where name='Bottle Coke'))->>'result' = 'hidden', 'material with stock history hidden');
-select pg_temp.ok(delete_item('material', (select id from stock_levels where name='Bottle Coke'))->>'result' = 'hidden', 'repeat delete is harmless');
+select pg_temp.ok(delete_item('material', (select id from materials where name='Bottle Coke'))->>'result' = 'hidden', 'material with stock history hidden');
+select pg_temp.ok(delete_item('material', (select id from materials where name='Bottle Coke'))->>'result' = 'hidden', 'repeat delete is harmless');
+reset role;
+
+\echo '== ACTIVITY LOG: EVERY STAFF ACTION, OWNER AND SUPER ADMIN ONLY =='
+set role authenticated;
+select pg_temp.as_user(3);
+select log_event('sign_in');
+select pg_temp.fails($$select log_event('anything')$$, 'only known events can be logged');
+select pg_temp.ok((select count(*) from audit_log) = 0, 'cashier cannot read the activity log');
+select pg_temp.fails($$select audit_summary(current_date, current_date)$$, 'cashier cannot see the summary');
+select pg_temp.as_user(5);
+select pg_temp.ok((select count(*) from audit_log) = 0, 'data entry cannot read the activity log');
+select pg_temp.fails($$select audit_summary(current_date, current_date)$$, 'data entry cannot see the summary');
+select pg_temp.fails($$delete from audit_log$$, 'nobody can delete log entries', '%permission%');
+select pg_temp.as_user(6);
+select record_production(pg_temp.rid('Buns'), 12, 'Morning tray');
+select log_event('sign_out');
+select pg_temp.as_user(2);
+select pg_temp.ok(exists (select 1 from audit_log where entity = 'prepared_movements' and action = 'insert' and actor_role = 'kitchen'
+  and (details->>'quantity')::numeric = 12), 'kitchen posting 12 buns is logged with the role Kitchen');
+select pg_temp.ok(exists (select 1 from audit_log where action = 'sign_in' and actor_role = 'cashier'), 'cashier sign-in logged');
+select pg_temp.ok(exists (select 1 from audit_log where action = 'sign_out' and actor_role = 'kitchen'), 'kitchen sign-out logged');
+select pg_temp.ok(exists (select 1 from audit_log where entity = 'sales' and actor_role = 'cashier'), 'sales logged against the cashier');
+select pg_temp.ok((select count(*) from jsonb_array_elements(audit_summary(current_date, current_date)) x where x->>'role' in ('cashier','kitchen')) = 2,
+  'owner sees a summary per person for today');
+select pg_temp.as_user(1);
+select pg_temp.ok((select count(*) from audit_log) > 0, 'super admin reads the log');
 reset role;
 
 \echo '== DELETE TEST DATA =='
@@ -469,7 +549,7 @@ select pg_temp.ok((select count(*) from sales) + (select count(*) from shifts) +
   + (select count(*) from debtors) + (select count(*) from expenses) + (select count(*) from pay_runs) + (select count(*) from capital_entries)
   + (select count(*) from audit_log) + (select count(*) from issue_batches) = 0, 'activity cleared');
 select pg_temp.ok((select count(*) from menu_items) = 24 and (select count(*) from recipes) = 20 and (select count(*) from materials) = 53
-  and (select count(*) from staff) = 2 and (select count(*) from profiles) = 6, 'setup kept: menu, recipes, materials, staff, logins');
+  and (select count(*) from staff) = 2 and (select count(*) from profiles) = 7, 'setup kept: menu, recipes, materials, staff, logins');
 select pg_temp.ok((select sum(stock_qty) + sum(ready_qty) from materials) = 0 and (select sum(ready_qty) from recipes) = 0, 'stock and kitchen balances back to zero');
 select pg_temp.ok((select price from menu_items where name = 'Jollof Rice') = 1200, 'prices kept');
 set role authenticated;

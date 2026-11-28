@@ -6,9 +6,9 @@ import { canOpen } from '@/lib/roles'
 import { useProfile } from './AppShell'
 
 const TABS = [
-  { href: '/kitchen', label: 'Food Ready' },
+  { href: '/kitchen', label: 'Post to Till' },
   { href: '/kitchen/issues', label: 'From Store' },
-  { href: '/kitchen/count', label: 'Count' },
+  { href: '/kitchen/count', label: 'Correct Counts' },
   { href: '/kitchen/report', label: 'Report' },
 ]
 

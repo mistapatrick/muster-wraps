@@ -1,4 +1,4 @@
-export type Role = 'super_admin' | 'admin' | 'cashier' | 'storekeeper' | 'data_entry' | 'kitchen'
+export type Role = 'super_admin' | 'admin' | 'cashier' | 'storekeeper' | 'data_entry' | 'kitchen' | 'store_data'
 export type PayMethod = 'cash' | 'transfer' | 'pos' | 'credit'
 export type Account = 'cash' | 'bank'
 
@@ -88,4 +88,7 @@ export interface PayRun { id: string; period_month: string; status: 'draft' | 'a
 export interface PayRunLine {
   id: string; run_id: string; staff_id: string; staff_name: string; days_worked: number
   gross: number; bonus: number; advances: number; deductions: number; net: number
+  /** From pay_run_detail: each advance and deduction, whether this run takes it, and what waits for next month */
+  items?: PayItem[]; carried?: number
 }
+export interface PayItem { id: string; item: 'advance' | 'infraction' | 'damage' | 'other'; date: string; amount: number; reason: string; included: boolean }

@@ -20,7 +20,7 @@ const running = (days: number) => (days === 0 ? 'today' : days === 1 ? '1 day' :
 export default function DebtorsPage() {
   const toast = useToast()
   const profile = useProfile()
-  const office = ['super_admin', 'admin', 'data_entry'].includes(profile.role)
+  const office = ['super_admin', 'admin', 'data_entry', 'store_data'].includes(profile.role)
   const isAdmin = profile.role === 'super_admin' || profile.role === 'admin'
   const { data, loading, error, reload } = useLoad(() => q<Debtor[]>(supabase().rpc('debtors_summary')))
   const [filter, setFilter] = useState<Filter>('owing')

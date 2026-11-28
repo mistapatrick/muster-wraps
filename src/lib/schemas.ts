@@ -93,7 +93,7 @@ export const newUserSchema = z.object({
   email: z.string().trim().toLowerCase().email('Enter a valid email address').max(120),
   password: z.string().min(10, 'Password must be at least 10 characters').max(72),
   full_name: required(80, 'Full name'),
-  role: z.enum(['super_admin', 'admin', 'cashier', 'storekeeper', 'data_entry', 'kitchen']),
+  role: z.enum(['super_admin', 'admin', 'cashier', 'storekeeper', 'data_entry', 'kitchen', 'store_data']),
 })
 export const passwordSchema = z.object({
   user_id: z.string().uuid(),

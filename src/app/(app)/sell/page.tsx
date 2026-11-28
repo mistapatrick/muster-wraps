@@ -1,5 +1,6 @@
 'use client'
 
+import Link from 'next/link'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
 import { errorText, lineTotal, naira, offerText } from '@/lib/format'
@@ -168,7 +169,10 @@ export default function SellPage() {
         ))}
       </div>
 
-      <p className="no-print mb-2 text-xs text-neutral-600">You can only sell what the kitchen has handed over. The number on each item is how many are left.</p>
+      <div className="no-print mb-2 flex items-center justify-between gap-2">
+        <p className="text-xs text-neutral-600">You can only sell what the kitchen has posted. The number on each item is how many are left.</p>
+        <Link href="/shift" className="flex min-h-10 shrink-0 items-center rounded-xl border border-neutral-300 bg-white px-3 text-sm font-semibold">Close shift</Link>
+      </div>
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
         {shown.map((m) => {
