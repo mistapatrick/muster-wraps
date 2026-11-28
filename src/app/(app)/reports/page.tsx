@@ -7,11 +7,11 @@ import { addDays, dateOnly, monthStart, naira, today } from '@/lib/format'
 import { Button, Card, Field, Input, Loaded, PageTitle, PrintArea, q, Row, Segmented, useLoad } from '@/components/ui'
 
 type Tab = 'income' | 'cash' | 'position'
-interface Income { sales: number; cost_of_sales: number; gross_profit: number; expenses: { category: string; amount: number }[]; expenses_total: number; salaries: number; wastage: number; total_operating: number; net_profit: number }
+interface Income { sales: number; ingredients_used?: number; production_costs?: { category: string; amount: number }[]; production_total?: number; cost_of_sales: number; gross_profit: number; expenses: { category: string; amount: number }[]; expenses_total: number; salaries: number; wastage: number; total_operating: number; net_profit: number }
 interface Cash { opening: number; lines: Record<string, number>; net_change: number; closing: number; closing_cash: number; closing_bank: number }
 interface Position { cash: number; bank: number; inventory: number; debtors: number; customer_credit: number; prepaid: number; staff_advances: number; equipment: number; total_assets: number; accrued_expenses: number; total_liabilities: number; owner_capital: number; retained_profit: number; total_equity: number; difference: number }
 
-const CASH_LABEL: Record<string, string> = { sales_cash: 'Cash sales', sales_transfer: 'Transfer sales', sales_pos: 'POS sales', debt_repayments: 'Debtors paying what they owe', owner_in: 'Money put in by owner', stock_purchases: 'Stock purchases', expenses: 'Expenses paid', salaries: 'Salaries and advances', equipment: 'Equipment bought', owner_out: 'Money taken out by owner' }
+const CASH_LABEL: Record<string, string> = { sales_cash: 'Cash sales', sales_transfer: 'Transfer sales', sales_pos: 'POS sales', debt_repayments: 'Debtors paying what they owe', owner_in: 'Money put in by owner', stock_purchases: 'Food stuff and drinks bought', expenses: 'Running costs paid', production_costs: 'Production costs paid (gas, firewood and so on)', salaries: 'Salaries and advances', equipment: 'Equipment bought', owner_out: 'Money taken out by owner' }
 const CASH_ORDER = Object.keys(CASH_LABEL)
 
 export default function ReportsPage() {
@@ -42,12 +42,14 @@ export default function ReportsPage() {
         <>
           <Row label="Sales (including credit sales)" value={naira(i.sales, true)} bold />
           <Row label="Less: cost of sales" value={naira(-i.cost_of_sales, true)} />
+          {i.ingredients_used != null ? <Row label="Food stuff, ingredients and drinks used" value={naira(i.ingredients_used, true)} indent /> : null}
+          {(i.production_costs ?? []).map((e) => <Row key={'p' + e.category} label={e.category} value={naira(e.amount, true)} indent />)}
           <Row label="Gross profit" value={naira(i.gross_profit, true)} bold tone={i.gross_profit >= 0 ? 'good' : 'bad'} />
-          <p className="pt-3 text-sm font-bold">Operating expenses</p>
+          <p className="pt-3 text-sm font-bold">Running costs</p>
           {i.expenses.map((e) => <Row key={e.category} label={e.category} value={naira(e.amount, true)} indent />)}
           <Row label="Salaries and wages" value={naira(i.salaries, true)} indent />
           <Row label="Wastage and stock shortage" value={naira(i.wastage, true)} indent />
-          <Row label="Total operating expenses" value={naira(i.total_operating, true)} bold />
+          <Row label="Total running costs" value={naira(i.total_operating, true)} bold />
           <Row label={i.net_profit >= 0 ? 'Net profit' : 'Net loss'} value={naira(i.net_profit, true)} bold tone={i.net_profit >= 0 ? 'good' : 'bad'} />
         </>) })() : null}
       {data?.cash && tab === 'cash' ? (() => { const c = data.cash; return (

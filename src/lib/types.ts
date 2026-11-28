@@ -78,6 +78,7 @@ export interface DebtorLedger {
 export interface Expense {
   id: string; expense_date: string; category: string; description: string
   amount: number; account: Account; covers_from: string | null; covers_to: string | null
+  cost_type: 'production' | 'operating'
 }
 
 export interface Staff {

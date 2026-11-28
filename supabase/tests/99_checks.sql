@@ -135,8 +135,8 @@ do $$ declare a text; b text; c text; begin
   if c = a then raise exception 'FAIL: a new reference did not make a new sale'; end if;
   if (select count(*) from sales where shift_id = (select id from shifts where closed_at is null and cashier_id = auth.uid())) <> 2 then raise exception 'FAIL: wrong number of sales on shift'; end if;
   raise notice 'ok: same reference returns the same receipt (%), new reference makes a new one (%)', a, c; end $$;
-insert into r select 'close1', close_shift(5600, 5000, '', 'cccccccc-0000-4000-8000-000000000001')::text;
-insert into r select 'close2', close_shift(5600, 5000, '', 'cccccccc-0000-4000-8000-000000000001')::text;
+insert into r select 'close1', close_shift(5600, 5000, '', 'c0ffee00-0000-4000-8000-000000000011')::text;
+insert into r select 'close2', close_shift(5600, 5000, '', 'c0ffee00-0000-4000-8000-000000000011')::text;
 do $$ begin
   if (select v from r where k='close1') <> (select v from r where k='close2') then raise exception 'FAIL: close retry differs'; end if;
   if (select count(*) from shifts where cashier_id = auth.uid() and closed_at is null) <> 0 then raise exception 'FAIL: shift still open'; end if;
@@ -510,6 +510,52 @@ set role authenticated;
 select pg_temp.as_user(5);
 select pg_temp.ok(delete_item('material', (select id from materials where name='Bottle Coke'))->>'result' = 'hidden', 'material with stock history hidden');
 select pg_temp.ok(delete_item('material', (select id from materials where name='Bottle Coke'))->>'result' = 'hidden', 'repeat delete is harmless');
+reset role;
+
+\echo '== ALL SPENDING: FOOD STUFF, RESALE, PRODUCTION AND RUNNING COSTS =='
+reset role;
+select set_config('my.rice_before', (select stock_qty::text from public.materials where name = 'Rice'), false);
+create function pg_temp.mid(p text) returns uuid language sql security definer as $$ select id from public.materials where name = p $$;
+set role authenticated;
+select pg_temp.as_user(3);
+select pg_temp.fails($$select record_purchase(jsonb_build_array(jsonb_build_object('material_id', pg_temp.mid('Rice'), 'purchase_units', 1, 'amount', 38000)), 'cash')$$, 'cashier cannot record purchases');
+select pg_temp.as_user(5);
+select record_purchase(jsonb_build_array(
+  jsonb_build_object('material_id', pg_temp.mid('Rice'), 'purchase_units', 2, 'amount', 76000),
+  jsonb_build_object('material_id', pg_temp.mid('Bottle Coke'), 'purchase_units', 1, 'amount', 5500)),
+  'cash', 'Kasuwa market', current_date, '9a1d0000-0000-4000-8000-0000000000a1');
+select record_purchase(jsonb_build_array(
+  jsonb_build_object('material_id', pg_temp.mid('Rice'), 'purchase_units', 2, 'amount', 76000),
+  jsonb_build_object('material_id', pg_temp.mid('Bottle Coke'), 'purchase_units', 1, 'amount', 5500)),
+  'cash', 'Kasuwa market', current_date, '9a1d0000-0000-4000-8000-0000000000a1');
+select pg_temp.fails($$select record_purchase(jsonb_build_array(jsonb_build_object('material_id', pg_temp.mid('Rice'), 'purchase_units', 1, 'amount', 38000)), 'cash', '', current_date + 1)$$, 'purchase cannot be dated in the future');
+select pg_temp.fails($$select record_purchase(jsonb_build_array(jsonb_build_object('material_id', pg_temp.mid('Rice'), 'purchase_units', 1, 'amount', 0)), 'cash')$$, 'purchase needs an amount');
+select record_purchase(jsonb_build_array(jsonb_build_object('material_id', pg_temp.mid('Sugar'), 'purchase_units', 1, 'amount', 1500)), 'bank', 'Shoprite', current_date - 3);
+reset role;
+select pg_temp.ok((select stock_qty from public.materials where name = 'Rice') - current_setting('my.rice_before')::numeric
+  = 2 * (select units_per_purchase from public.materials where name = 'Rice'), 'rice bought on the Expenses screen goes into stock (retry counted once)');
+select pg_temp.ok((select private.local_date(max(created_at)) from public.stock_movements where supplier = 'Shoprite') = current_date - 3, 'an earlier purchase keeps its date');
+set role authenticated;
+select pg_temp.as_user(5);
+insert into expenses (category, amount, account, cost_type) values ('Firewood and charcoal', 4000, 'cash', 'production');
+insert into expenses (category, amount, account, cost_type) values ('Gas refill', 18000, 'cash', 'production');
+insert into expenses (category, amount, account) values ('Generator repair', 7000, 'cash');
+select pg_temp.fails($$insert into expenses (category, amount, account, cost_type) values ('X', 100, 'cash', 'other')$$, 'only production or running cost');
+select spending_report(current_date - 3, current_date) as sp \gset
+select pg_temp.ok((select count(*) from jsonb_array_elements(:'sp'::jsonb->'groups') g where g->>'group' in ('ingredients','resale','production','running')) = 4,
+  'spending report groups: ingredients, resale, production, running', :'sp'::jsonb->>'groups');
+select pg_temp.ok(not exists (select 1 from jsonb_array_elements(:'sp'::jsonb->'groups') g where g->>'group' = 'salaries'), 'data entry does not see salaries in spending');
+select pg_temp.ok((select (g->>'amount')::numeric from jsonb_array_elements(:'sp'::jsonb->'groups') g where g->>'group' = 'production') >= 22000, 'production costs total includes gas and firewood');
+select pg_temp.as_user(2);
+select pg_temp.ok(exists (select 1 from jsonb_array_elements(spending_report(current_date - 60, current_date + 40)->'groups') g where g->>'group' = 'salaries'), 'owner sees salaries in spending');
+select income_statement(current_date, current_date) as inc \gset
+select pg_temp.ok((:'inc'::jsonb->>'production_total')::numeric >= 22000
+  and (:'inc'::jsonb->>'cost_of_sales')::numeric = (:'inc'::jsonb->>'ingredients_used')::numeric + (:'inc'::jsonb->>'production_total')::numeric
+  and not jsonb_path_exists(:'inc'::jsonb, '$.expenses[*] ? (@.category == "Gas refill")')
+  and jsonb_path_exists(:'inc'::jsonb, '$.expenses[*] ? (@.category == "Generator repair")'),
+  'income statement: gas and firewood in cost of sales, generator repair in running costs');
+select pg_temp.ok((cash_flow(current_date, current_date)->'lines'->>'production_costs')::numeric <= -22000, 'cash flow shows production costs on their own line');
+select pg_temp.ok((financial_position(current_date + 40)->>'difference')::numeric = 0, 'statements still balance');
 reset role;
 
 \echo '== ACTIVITY LOG: EVERY STAFF ACTION, OWNER AND SUPER ADMIN ONLY =='

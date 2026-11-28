@@ -267,8 +267,9 @@ A **new** Supabase project set up from the latest `01_schema.sql` already includ
 | 27 Nov 2026 | `08_update_counter_only.sql` | The till always sells only what the kitchen has handed over (food and drinks), never below zero, no switch. Menu items not linked to food or a drink cannot be sold. Admin, super admin and data entry can view, remove a mistaken entry, reset to zero or delete on the kitchen screen. Any negative balance is set to zero |
 | 28 Nov 2026 | `09_update_roles_payroll.sql` | New role Store + Data Entry (Data Entry and Storekeeper stay separate); only the owner resets, corrects or writes off (staff, waste, charity) what is at the till; payroll deductions for infractions, damages and other, taken automatically with the balance worked out |
 | 28 Nov 2026 | `10_update_activity_log.sql` | Activity Log for the owner and Super Admin: every action with the person's role, sign-ins and sign-outs, food and drinks posted to the till; filter by period, person, role and area; summary per person; download |
+| 28 Nov 2026 | `11_update_all_spending.sql` | Expenses screen records all spending: food stuff, ingredients, packaging and drinks for resale (into the store), production costs not kept in stock (counted in cost of sales), and running costs; All spending report by group and category |
 
-Run the update scripts **in order** (04 to 10). If you ever run 04 again, run 05 to 10 again straight after it.
+Run the update scripts **in order** (04 to 11). If you ever run 04 again, run 05 to 11 again straight after it.
 
 **After installing 09:** Data Entry no longer does store work. If your Data Entry person also runs the store, change their role to **Store + Data Entry** in More > User Accounts.
 
@@ -343,7 +344,8 @@ All but the Cashier are signed out after 15 minutes idle.
 | Update 4: deleting menu items, recipes and raw materials | `supabase/07_update_delete_items.sql` (frozen as shipped) |
 | Update 5: the till sells only what the kitchen handed over | `supabase/08_update_counter_only.sql` (frozen as shipped) |
 | Update 6: Store + Data Entry role, owner-only kitchen corrections, payroll deductions | `supabase/09_update_roles_payroll.sql` (frozen as shipped) |
-| Update 7: Activity Log | `supabase/10_update_activity_log.sql` (built from `01_schema.sql`) |
+| Update 7: Activity Log | `supabase/10_update_activity_log.sql` (frozen as shipped) |
+| Update 8: all spending on the Expenses screen | `supabase/11_update_all_spending.sql` (built from `01_schema.sql`) |
 | Delete test data, keep setup | `supabase/90_delete_test_data.sql` calls `private.delete_test_data()`, which the app cannot reach |
 | Safe-retry references in the app | `src/lib/ref.ts` |
 | Support line text and number | `src/lib/brand.ts` |
@@ -393,7 +395,7 @@ pg_dump "CONNECTION-STRING" --schema=public --no-owner -Fc -f muster-backup-$(da
 | Update 3 (27 Nov 2026) | Kitchen role sees no prices or costs; ready portions and debtor balances cannot be typed in, only changed by guarded functions; credit limit checked inside the sale with the debtor row locked; recording food, write-offs, repayments and new debtors use the same safe-retry references; the kitchen cannot confirm an issue it made itself; the delete-test-data function is in the private schema, unreachable from the app, and needs an exact phrase | Tested |
 | Remaining, low | Text fields refuse `<` and `>` in the browser only. This is extra; the real protection is React's escaping. Any future export (CSV, email) must escape text too | Accepted |
 
-**Tested:** the database on PostgreSQL 16 as each of the six roles (143 checks), on a fresh install and on an old install upgraded with 04 to 10 (06 to 10 run twice); a clean install and production build
+**Tested:** the database on PostgreSQL 16 as each of the six roles (156 checks), on a fresh install and on an old install upgraded with 04 to 11 (06 to 11 run twice); a clean install and production build
 from the zip; every screen opened in Chrome at phone and desktop size against recorded data.
 **Not yet tested:** the app against a live Supabase project, and the click-by-click steps on the Supabase,
 GitHub and Vercel websites. Part E is that test.

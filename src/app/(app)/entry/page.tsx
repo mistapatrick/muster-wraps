@@ -9,7 +9,7 @@ const LINKS = [
   { href: '/entry/menu', label: 'Menu and Prices', hint: 'What is sold, selling prices, cost and margin' },
   { href: '/entry/materials', label: 'Raw Material Prices', hint: 'Update prices when the market changes' },
   { href: '/entry/recipes', label: 'Recipes', hint: 'Ingredients, quantities and batch yield' },
-  { href: '/entry/expenses', label: 'Expenses', hint: 'Rent, power, fuel, levies and other money out' },
+  { href: '/entry/expenses', label: 'Expenses and Spending', hint: 'Food stuff, drinks for resale, production and running costs, and all spending' },
   { href: '/stock/receive', label: 'Stock', hint: 'Goods received, issues to kitchen, stock count' },
   { href: '/kitchen', label: 'Kitchen', hint: 'Food and drinks posted to the till' },
   { href: '/debtors', label: 'Debtors', hint: 'Approve customers for credit, set limits, record payments' },

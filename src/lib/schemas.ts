@@ -59,6 +59,7 @@ export const expenseSchema = z
     account: z.enum(['cash', 'bank']),
     covers_from: date.nullable(),
     covers_to: date.nullable(),
+    cost_type: z.enum(['production', 'operating']),
   })
   .refine((v) => (v.covers_from == null) === (v.covers_to == null), 'Give both the start and the end of the period covered')
   .refine((v) => !v.covers_from || !v.covers_to || v.covers_to >= v.covers_from, 'The period covered ends before it starts')
