@@ -3,30 +3,40 @@
 import Link from 'next/link'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { supabase } from '@/lib/supabase/client'
-import { errorText, lineTotal, naira, offerText } from '@/lib/format'
+import { cartKey, errorText, naira, offerText, portions, priceLine, type CartLine } from '@/lib/format'
 import type { Availability, Debtor, MenuItem, PayMethod, SaleReceipt, Settings } from '@/lib/types'
-import { Badge, Button, Loaded, Modal, NumberInput, PrintArea, q, SearchBox, Segmented, useLoad, useToast } from '@/components/ui'
+import { Badge, Button, Field, Input, Loaded, Modal, NumberInput, PrintArea, q, SearchBox, Segmented, Select, useLoad, useToast } from '@/components/ui'
+import { useProfile } from '@/components/AppShell'
 import Receipt, { receiptText } from '@/components/Receipt'
 import OpenShift, { type ShiftSummary } from '@/components/OpenShift'
 import { useRequestRef } from '@/lib/ref'
 
 const CATEGORIES = ['All', 'Meals', 'Soup & Swallow', 'Proteins', 'Pastries', 'Drinks']
-type Cart = Record<string, number>
 const NO_AVAILABILITY: Availability = { enforced: false, items: {}, unlinked: [] }
 
 export default function SellPage() {
   const toast = useToast()
   const { data, loading, error, reload } = useLoad(async () => {
     const [menu, settings, shift] = await Promise.all([
-      q<MenuItem[]>(supabase().from('menu_items').select('id, name, category, price, sort_order, deal_qty, deal_price').eq('active', true).order('sort_order').order('name')),
-      q<Settings>(supabase().from('settings').select('business_name, address, phone, receipt_footer').eq('id', 1).single()),
+      q<MenuItem[]>(supabase().from('menu_items').select('id, name, category, price, sort_order, deal_qty, deal_price, half_price, staff_price, with_soup, is_soup, companion_id, companion_price, companion_max').eq('active', true).order('sort_order').order('name')),
+      q<Settings>(supabase().from('settings').select('business_name, address, phone, receipt_footer, cashier_discount_max').eq('id', 1).single()),
       q<ShiftSummary>(supabase().rpc('shift_summary')),
     ])
     return { menu, settings, shift }
   })
   const [avail, setAvail] = useState<Availability>(NO_AVAILABILITY)
   const [category, setCategory] = useState('All')
-  const [cart, setCart] = useState<Cart>({})
+  const [cart, setCart] = useState<CartLine[]>([])
+  const { role } = useProfile()
+  const isOwner = role === 'admin' || role === 'super_admin'
+  // Choosing a size and soup for a swallow or an item sold as a half plate
+  const [pick, setPick] = useState<{ item: MenuItem; half: boolean; soups: string[]; qty: number } | null>(null)
+  // Staff sale and money off
+  const [buyer, setBuyer] = useState<'customer' | 'staff'>('customer')
+  const [staffList, setStaffList] = useState<{ id: string; name: string }[] | null>(null)
+  const [staffId, setStaffId] = useState('')
+  const [discount, setDiscount] = useState('')
+  const [reason, setReason] = useState('')
   const [open, setOpen] = useState(false)
   const [method, setMethod] = useState<PayMethod>('cash')
   const [tendered, setTendered] = useState('')
@@ -54,48 +64,112 @@ export default function SellPage() {
   // The cart is kept on the phone, so a dropped connection or a refresh never loses it.
   useEffect(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem('mw_cart') ?? '{}')
-      if (saved && typeof saved === 'object') setCart(saved)
+      const saved = JSON.parse(localStorage.getItem('mw_cart2') ?? '[]')
+      if (Array.isArray(saved)) setCart(saved.filter((l) => l && typeof l.id === 'string' && l.qty > 0).map((l) => ({ id: l.id, qty: l.qty, half: !!l.half, soups: Array.isArray(l.soups) ? l.soups : [] })))
     } catch { /* ignore a damaged cart */ }
   }, [])
-  useEffect(() => localStorage.setItem('mw_cart', JSON.stringify(cart)), [cart])
+  useEffect(() => localStorage.setItem('mw_cart2', JSON.stringify(cart)), [cart])
 
-  const menu = data?.menu ?? []
+  const menu = useMemo(() => data?.menu ?? [], [data])
+  const byId = useMemo(() => new Map(menu.map((m) => [m.id, m])), [menu])
+  const soups = useMemo(() => menu.filter((m) => m.is_soup), [menu])
   // Once counts are loaded, an item missing from them has nothing recorded, so 0 can be sold.
-  const left = (id: string): number | null => (id in avail.items ? avail.items[id] : avail.enforced ? 0 : null)
+  const left = (id: string): number | null => (id in avail.items ? Number(avail.items[id]) : avail.enforced ? 0 : null)
   const unlinked = (id: string) => (avail.unlinked ?? []).includes(id)
-  const lines = useMemo(() => menu.filter((m) => cart[m.id] > 0).map((m) => {
-    const qty = cart[m.id]
-    const full = qty * Number(m.price)
-    const total = lineTotal(qty, Number(m.price), m.deal_qty, m.deal_price)
-    return { ...m, qty, total, saved: full - total }
-  }), [menu, cart])
-  const total = lines.reduce((s, l) => s + l.total, 0)
+  // Portions of each item already in the cart, soups included (two soups = half of each).
+  const used = useMemo(() => {
+    const u: Record<string, number> = {}
+    for (const l of cart) {
+      const size = l.half ? 0.5 : 1
+      u[l.id] = (u[l.id] ?? 0) + l.qty * size
+      for (const sid of l.soups) u[sid] = (u[sid] ?? 0) + (l.qty * size) / l.soups.length
+    }
+    return u
+  }, [cart])
+  const free = (id: string) => { const l = left(id); return l == null ? Infinity : l - (used[id] ?? 0) }
+  const staff = buyer === 'staff' && !!staffId
+  const lines = useMemo(() => cart.filter((l) => byId.has(l.id)).map((l) => {
+    const m = byId.get(l.id)!
+    const { unit, total } = priceLine(l, m, cart, staff)
+    const list = l.qty * (l.half ? Number(m.half_price ?? 0) : Number(m.price))
+    const soupNames = l.soups.map((sid) => byId.get(sid)?.name ?? 'Soup')
+    return { ...l, key: cartKey(l), item: m, unit, total, saved: Math.max(list - total, 0), soupNames }
+  }), [cart, byId, staff])
+  const subtotal = lines.reduce((s, l) => s + l.total, 0)
+  const off = Math.min(Number(discount || 0), subtotal)
+  const total = subtotal - off
   const count = lines.reduce((s, l) => s + l.qty, 0)
   const cash = Number(tendered || 0)
   const change = cash - total
-  const shown = category === 'All' ? menu : menu.filter((m) => m.category === category)
+  // Soups with no price of their own are only chosen with a swallow, so they have no tile.
+  const shown = (category === 'All' ? menu : menu.filter((m) => m.category === category)).filter((m) => !(m.is_soup && Number(m.price) === 0))
   const debtor = debtors?.find((d) => d.id === debtorId) ?? null
   const overLimit = method === 'credit' && !!debtor && total > Number(debtor.available)
+  const cap = Number(data?.settings.cashier_discount_max ?? 0)
+  const discountProblem = off > 0 && reason.trim().length < 3 ? 'Give a reason for the discount'
+    : !isOwner && off > cap ? `A cashier can take off up to ${naira(cap)}. Ask the owner for more.`
+    : buyer === 'staff' && !staffId ? 'Choose the member of staff' : ''
 
-  // Functional updates, so two quick taps always count as two. When the kitchen rule is on, never past what is left.
-  const bump = (id: string, by: number) =>
+  // Add to the cart (or take away), never past what the kitchen has left.
+  function add(line: Omit<CartLine, 'qty'>, by: number) {
+    const key = cartKey(line)
     setCart((c) => {
-      const next = { ...c }
-      const cap = avail.enforced ? (avail.items[id] ?? 0) : 999
-      const qty = Math.min((next[id] ?? 0) + by, 999, by > 0 ? cap : Infinity)
-      if (qty <= 0) delete next[id]
-      else next[id] = qty
+      const i = c.findIndex((x) => cartKey(x) === key)
+      const next = [...c]
+      if (i < 0) { if (by > 0) next.push({ ...line, qty: Math.min(by, 999) }) }
+      else {
+        const qty = Math.min(next[i].qty + by, 999)
+        if (qty <= 0) next.splice(i, 1)
+        else next[i] = { ...next[i], qty }
+      }
       return next
     })
-  function tap(m: MenuItem) {
-    const l = left(m.id)
-    if (unlinked(m.id)) return toast(`${m.name} is not set up for counting yet. Ask the admin.`, 'error')
-    if (l != null && (cart[m.id] ?? 0) >= l) {
-      return toast(l === 0 ? `${m.name} is finished. Ask the kitchen.` : `Only ${l} ${m.name} left`, 'error')
-    }
-    bump(m.id, 1)
   }
+  function fits(line: Omit<CartLine, 'qty'>, qty: number) {
+    const size = line.half ? 0.5 : 1
+    const m = byId.get(line.id)!
+    if (free(line.id) < qty * size - 1e-9) {
+      const f = Math.max(free(line.id), 0)
+      toast(f <= 0 ? `${m.name} is finished. Ask the kitchen.` : `Only ${portions(f)} ${m.name} left`, 'error')
+      return false
+    }
+    for (const sid of line.soups) {
+      if (free(sid) < (qty * size) / line.soups.length - 1e-9) {
+        toast(`Not enough ${byId.get(sid)?.name ?? 'soup'} left. Choose another soup.`, 'error')
+        return false
+      }
+    }
+    return true
+  }
+  function tap(m: MenuItem) {
+    if (unlinked(m.id)) return toast(`${m.name} is not set up for counting yet. Ask the admin.`, 'error')
+    if (free(m.id) < (m.half_price != null ? 0.5 : 1)) return toast(`${m.name} is finished. Ask the kitchen.`, 'error')
+    if (m.with_soup || m.half_price != null) return setPick({ item: m, half: free(m.id) < 1, soups: [], qty: 1 })
+    const line = { id: m.id, half: false, soups: [] }
+    if (fits(line, 1)) add(line, 1)
+  }
+  function more(l: CartLine) {
+    const line = { id: l.id, half: l.half, soups: l.soups }
+    if (fits(line, 1)) add(line, 1)
+  }
+  function addPicked() {
+    if (!pick) return
+    const line = { id: pick.item.id, half: pick.half, soups: pick.soups }
+    if (fits(line, pick.qty)) { add(line, pick.qty); setPick(null) }
+  }
+  function toggleSoup(id: string) {
+    setPick((p) => p && ({ ...p, soups: p.soups.includes(id) ? p.soups.filter((x) => x !== id) : p.soups.length >= 2 ? [p.soups[1], id] : [...p.soups, id] }))
+  }
+
+  async function chooseBuyer(b: 'customer' | 'staff') {
+    setBuyer(b)
+    if (b === 'customer') { setStaffId(''); return }
+    if (!staffList) {
+      try { setStaffList(await q<{ id: string; name: string }[]>(supabase().rpc('staff_for_till'))) }
+      catch (e) { toast(errorText(e), 'error') }
+    }
+  }
+  function resetExtras() { setBuyer('customer'); setStaffId(''); setDiscount(''); setReason('') }
 
   async function chooseMethod(m: PayMethod) {
     setMethod(m)
@@ -110,23 +184,28 @@ export default function SellPage() {
 
   async function complete() {
     if (!lines.length) return
+    if (discountProblem) return toast(discountProblem, 'error')
     if (method === 'cash' && cash < total) return toast('Cash received is less than the total', 'error')
     if (method === 'credit' && !debtor) return toast('Choose the debtor', 'error')
     if (overLimit) return toast(`${debtor!.name} can only take ${naira(debtor!.available)} more on credit`, 'error')
     setBusy(true)
     const details = {
-      p_items: lines.map((l) => ({ menu_item_id: l.id, quantity: l.qty })),
+      p_items: lines.map((l) => ({ menu_item_id: l.id, quantity: l.qty, half: l.half, soups: l.soups })),
       p_method: method,
       p_tendered: method === 'cash' ? cash : 0,
       p_debtor: method === 'credit' ? debtorId : null,
+      p_discount: off,
+      p_discount_reason: off > 0 ? reason.trim() : '',
+      p_staff: staff ? staffId : null,
     }
     try {
       // Same cart and payment as a failed attempt = same reference, so a retry never records the sale twice.
       const sale = await q<SaleReceipt>(supabase().rpc('create_sale', { ...details, p_ref: saleRef.refFor(details) }))
       saleRef.reset()
       setReceipt(sale)
-      setCart({})
+      setCart([])
       setTendered('')
+      resetExtras()
       setOpen(false)
       if (method === 'credit') { setDebtors(null); setDebtorId(null); setMethod('cash') }
     } catch (e) {
@@ -176,25 +255,33 @@ export default function SellPage() {
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
         {shown.map((m) => {
-          const qty = cart[m.id] ?? 0
+          const qty = cart.filter((l) => l.id === m.id).reduce((s, l) => s + l.qty, 0)
           const l = left(m.id)
-          const remaining = l == null ? null : l - qty
-          const finished = unlinked(m.id) || (l != null && l <= 0)
+          const remaining = l == null ? null : Math.max(l - (used[m.id] ?? 0), 0)
+          const finished = unlinked(m.id) || (l != null && (remaining ?? 0) < (m.half_price != null ? 0.5 : 1))
           return (
             <button key={m.id} type="button" onClick={() => tap(m)} aria-disabled={finished}
               className={`relative flex min-h-24 flex-col justify-between rounded-2xl border-2 p-3 text-left transition active:scale-[0.98] ${finished ? 'border-neutral-200 bg-neutral-100 opacity-60' : qty ? 'border-brand bg-white' : 'border-neutral-200 bg-white'}`}>
               <span className="pr-8 text-base font-semibold leading-tight">{m.name}</span>
+              {m.with_soup ? <span className="text-xs font-semibold text-neutral-600">With soup of choice</span> : null}
+              {m.half_price != null ? <span className="text-xs font-semibold text-neutral-600">Half {naira(m.half_price)}</span> : null}
               {m.deal_qty ? <span className="text-xs font-semibold text-ring">Offer: {offerText(m.deal_qty, m.deal_price)}</span> : null}
+              {m.companion_id && byId.get(m.companion_id) ? <span className="text-xs font-semibold text-ring">{naira(m.companion_price)} with {byId.get(m.companion_id)!.name}</span> : null}
               <span className="flex items-end justify-between gap-1">
                 <span className="tabular text-lg font-bold text-wrap">{naira(m.price)}</span>
                 {unlinked(m.id) ? <Badge tone="bad">Not set up</Badge> : finished ? <Badge tone="bad">Finished</Badge>
-                  : remaining != null ? <span className={`tabular text-xs font-semibold ${remaining <= 3 ? 'text-wrap' : 'text-neutral-500'}`}>{remaining} left</span> : null}
+                  : remaining != null ? <span className={`tabular text-xs font-semibold ${remaining <= 3 ? 'text-wrap' : 'text-neutral-500'}`}>{portions(remaining)} left</span> : null}
               </span>
               {qty ? <span className="absolute right-2 top-2 flex h-8 min-w-8 items-center justify-center rounded-full bg-brand px-2 text-sm font-bold">{qty}</span> : null}
             </button>
           )
         })}
       </div>
+      {soups.length && (category === 'All' || category === 'Soup & Swallow') ? (
+        <p className="no-print mt-2 text-xs text-neutral-600">
+          Soup left: {soups.map((sp) => `${sp.name} ${left(sp.id) == null ? '' : portions(Math.max(free(sp.id), 0))}`).join(' · ')}. Tap a swallow to choose its soup.
+        </p>
+      ) : null}
 
       {count > 0 ? (
         <div className="no-print fixed inset-x-0 bottom-16 z-30 px-3 pb-2 md:bottom-4 md:left-52">
@@ -208,26 +295,47 @@ export default function SellPage() {
 
       <Modal open={open} onClose={() => setOpen(false)} title="Complete sale"
         footer={<>
-          <Button variant="secondary" onClick={() => { setCart({}); saleRef.reset(); setOpen(false) }}>Clear</Button>
+          <Button variant="secondary" onClick={() => { setCart([]); resetExtras(); saleRef.reset(); setOpen(false) }}>Clear</Button>
           <Button className="flex-1" size="lg" busy={busy} onClick={complete}
-            disabled={!lines.length || (method === 'cash' && cash < total) || (method === 'credit' && (!debtor || overLimit))}>
+            disabled={!lines.length || !!discountProblem || (method === 'cash' && cash < total) || (method === 'credit' && (!debtor || overLimit))}>
             {method === 'credit' ? 'Sell on Credit' : 'Complete Sale'} · {naira(total)}
           </Button>
         </>}>
         <ul className="divide-y divide-neutral-100">
           {lines.map((l) => (
-            <li key={l.id} className="flex items-center gap-2 py-2">
+            <li key={l.key} className="flex items-center gap-2 py-2">
               <div className="min-w-0 flex-1">
-                <p className="truncate font-semibold">{l.name}</p>
-                <p className="tabular text-sm text-neutral-600">{naira(l.price)} each · {naira(l.total)}</p>
-                {l.saved > 0 ? <p className="text-xs font-semibold text-ring">Offer {offerText(l.deal_qty, l.deal_price)}: saves {naira(l.saved)}</p> : null}
+                <p className="truncate font-semibold">{l.item.name}{l.half ? ' (Half)' : ''}</p>
+                {l.soupNames.length ? <p className="text-xs text-neutral-700">with {l.soupNames.join(' + ')}{l.soupNames.length > 1 ? ' (half each)' : ''}</p> : null}
+                <p className="tabular text-sm text-neutral-600">{naira(l.unit)} each · {naira(l.total)}</p>
+                {l.saved > 0 ? <p className="text-xs font-semibold text-ring">{staff && l.item.staff_price != null ? 'Staff price' : l.item.companion_id ? 'With ' + (byId.get(l.item.companion_id)?.name ?? 'companion') : 'Offer ' + offerText(l.item.deal_qty, l.item.deal_price)}: saves {naira(l.saved)}</p> : null}
               </div>
-              <button type="button" aria-label={`One less ${l.name}`} onClick={() => bump(l.id, -1)} className="h-11 w-11 rounded-full border border-neutral-300 text-xl font-bold">−</button>
+              <button type="button" aria-label={`One less ${l.item.name}`} onClick={() => add(l, -1)} className="h-11 w-11 rounded-full border border-neutral-300 text-xl font-bold">−</button>
               <span className="tabular w-8 text-center text-lg font-bold">{l.qty}</span>
-              <button type="button" aria-label={`One more ${l.name}`} onClick={() => tap(l)} className="h-11 w-11 rounded-full bg-brand text-xl font-bold">+</button>
+              <button type="button" aria-label={`One more ${l.item.name}`} onClick={() => more(l)} className="h-11 w-11 rounded-full bg-brand text-xl font-bold">+</button>
             </li>
           ))}
         </ul>
+        <div className="space-y-2 rounded-xl border border-neutral-200 p-3">
+          <p className="text-sm font-semibold">Who is buying?</p>
+          <Segmented value={buyer} onChange={chooseBuyer} options={[{ value: 'customer', label: 'Customer' }, { value: 'staff', label: 'Staff (staff prices)' }]} />
+          {buyer === 'staff' ? (
+            <Select value={staffId} onChange={(e) => setStaffId(e.target.value)} aria-label="Member of staff">
+              <option value="">{staffList ? 'Choose the member of staff' : 'Loading staff…'}</option>
+              {(staffList ?? []).map((st) => <option key={st.id} value={st.id}>{st.name}</option>)}
+            </Select>
+          ) : null}
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Money off (₦)" hint={isOwner ? 'Owner: no limit' : `Up to ${naira(cap)}`}>
+              <NumberInput value={discount} onChange={(e) => setDiscount(e.target.value.replace(/[^\d.]/g, ''))} placeholder="0" />
+            </Field>
+            <Field label="Reason">
+              <Input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={120} placeholder="e.g. Regular customer" />
+            </Field>
+          </div>
+          {off > 0 ? <p className="tabular text-sm">Before discount {naira(subtotal)} · less {naira(off)} · <b>to pay {naira(total)}</b></p> : null}
+          {discountProblem ? <p className="text-sm font-semibold text-wrap">{discountProblem}</p> : null}
+        </div>
         <div>
           <p className="mb-1 text-sm font-semibold">Payment</p>
           <Segmented value={method} onChange={chooseMethod} options={[
@@ -282,6 +390,52 @@ export default function SellPage() {
         ) : (
           <p className="rounded-xl bg-orange-50 p-3 text-sm">Confirm the {method === 'pos' ? 'POS slip' : 'bank alert'} for <b className="tabular">{naira(total)}</b> before completing the sale.</p>
         )}
+      </Modal>
+
+      <Modal open={!!pick} onClose={() => setPick(null)} title={pick?.item.name ?? ''}
+        footer={<>
+          <Button variant="secondary" onClick={() => setPick(null)}>Cancel</Button>
+          <Button className="flex-1" size="lg" onClick={addPicked}>
+            Add {pick?.qty ?? 1} · {pick ? naira(priceLine({ id: pick.item.id, qty: pick.qty, half: pick.half, soups: pick.soups }, pick.item, cart, staff).total) : ''}
+          </Button>
+        </>}>
+        {pick ? (
+          <>
+            {pick.item.half_price != null ? (
+              <div>
+                <p className="mb-1 text-sm font-semibold">Size</p>
+                <Segmented value={pick.half ? 'half' : 'full'} onChange={(v) => setPick({ ...pick, half: v === 'half' })} options={[
+                  { value: 'full', label: `Full plate ${naira(pick.item.price)}` }, { value: 'half', label: `Half plate ${naira(pick.item.half_price)}` }]} />
+              </div>
+            ) : null}
+            {pick.item.with_soup ? (
+              <div>
+                <p className="mb-1 text-sm font-semibold">Soup (free). Tap one, or two to mix half and half.</p>
+                <div className="flex flex-wrap gap-2">
+                  {soups.map((sp) => {
+                    const on = pick.soups.includes(sp.id)
+                    const f = free(sp.id)
+                    return (
+                      <button key={sp.id} type="button" onClick={() => toggleSoup(sp.id)} disabled={!on && f <= 0}
+                        className={`min-h-11 rounded-full px-4 text-sm font-semibold ${on ? 'bg-ink text-white' : f <= 0 ? 'border border-neutral-200 bg-neutral-100 text-neutral-400' : 'border border-neutral-300 bg-white'}`}>
+                        {sp.name}{f === Infinity ? '' : ` · ${portions(Math.max(f, 0))}`}
+                      </button>
+                    )
+                  })}
+                  {!soups.length ? <p className="text-sm text-neutral-600">No soups on the menu yet. The admin ticks &quot;This is a soup&quot; in Menu and Prices.</p> : null}
+                </div>
+                {pick.soups.length === 2 ? <p className="mt-1 text-xs text-neutral-600">Half of each soup is taken from the kitchen count.</p> : null}
+                {!pick.soups.length ? <p className="mt-1 text-xs text-neutral-600">No soup chosen: the swallow is sold on its own.</p> : null}
+              </div>
+            ) : null}
+            <div className="flex items-center gap-3">
+              <p className="flex-1 text-sm font-semibold">How many?</p>
+              <button type="button" aria-label="One less" onClick={() => setPick({ ...pick, qty: Math.max(1, pick.qty - 1) })} className="h-11 w-11 rounded-full border border-neutral-300 text-xl font-bold">−</button>
+              <span className="tabular w-8 text-center text-lg font-bold">{pick.qty}</span>
+              <button type="button" aria-label="One more" onClick={() => setPick({ ...pick, qty: Math.min(99, pick.qty + 1) })} className="h-11 w-11 rounded-full bg-brand text-xl font-bold">+</button>
+            </div>
+          </>
+        ) : null}
       </Modal>
 
       <Modal open={!!receipt} onClose={() => setReceipt(null)} title={receipt?.payment_method === 'credit' ? 'Credit sale recorded' : 'Sale complete'}

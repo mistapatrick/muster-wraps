@@ -19,7 +19,7 @@ export default function SalesPage() {
     const to = new Date(addDays(day, 1) + 'T00:00:00+01:00').toISOString()
     const [sales, settings] = await Promise.all([
       q<(SaleReceipt & { debtors?: { name: string } | null })[]>(supabase().from('sales')
-        .select('id, receipt_no, total, payment_method, amount_tendered, change_due, status, void_reason, created_at, debtors(name), lines:sale_lines(name, quantity, unit_price, line_total, discount)')
+        .select('id, receipt_no, total, payment_method, amount_tendered, change_due, status, void_reason, created_at, discount, discount_reason, debtors(name), lines:sale_lines(name, quantity, unit_price, line_total, discount, portion)')
         .gte('created_at', from).lt('created_at', to).order('receipt_no', { ascending: false }).limit(500)),
       q<Settings>(supabase().from('settings').select('business_name, address, phone, receipt_footer').eq('id', 1).single()),
     ])
@@ -57,7 +57,7 @@ export default function SalesPage() {
               <Card key={s.id} onClick={() => setView(s)} className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <p className="font-semibold">{receiptNo(s.receipt_no)} <span className="font-normal text-neutral-500">· {timeOnly(s.created_at)}</span></p>
-                  <p className="truncate text-sm text-neutral-600">{s.lines.map((l) => `${l.quantity} ${l.name}`).join(', ')}</p>
+                  <p className="truncate text-sm text-neutral-600">{s.lines.map((l) => (l.name.startsWith(' ') ? l.name.trim() : `${l.quantity} ${l.name}`)).join(', ')}{Number(s.discount ?? 0) > 0 ? ` · less ${naira(s.discount)} (${s.discount_reason})` : ''}</p>
                 </div>
                 <div className="text-right">
                   <p className={`tabular text-lg font-bold ${s.status === 'void' ? 'text-neutral-400 line-through' : ''}`}>{naira(s.total)}</p>

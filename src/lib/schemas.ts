@@ -37,7 +37,18 @@ export const menuItemSchema = z.object({
   active: z.boolean(),
   deal_qty: z.coerce.number().int('Offer quantity must be a whole number').min(2, 'An offer is for 2 or more').max(100).nullable(),
   deal_price: money('Offer price').nullable(),
+  half_price: money('Half plate price').nullable(),
+  staff_price: money('Staff price').nullable(),
+  with_soup: z.boolean(),
+  is_soup: z.boolean(),
+  companion_id: z.string().uuid().nullable(),
+  companion_price: money('Price with the other item').nullable(),
+  companion_max: z.coerce.number().int('Enter a whole number').min(1, 'At least 1').max(10, 'At most 10').nullable(),
 }).refine((v) => (v.deal_qty == null) === (v.deal_price == null), 'Give both the offer quantity and the offer price, or neither')
+  .refine((v) => v.half_price == null || (v.half_price > 0 && v.half_price <= v.price), 'The half plate price must be above zero and not more than the full price')
+  .refine((v) => !(v.with_soup && v.is_soup), 'An item cannot be both a swallow and a soup')
+  .refine((v) => (v.companion_id == null) === (v.companion_price == null) && (v.companion_id == null) === (v.companion_max == null),
+    'For a cheaper price with another item, choose the item, the price and how many')
   .refine((v) => v.deal_qty == null || v.deal_price == null || v.deal_price < v.deal_qty * v.price,
     'The offer price should be less than buying them one by one')
 

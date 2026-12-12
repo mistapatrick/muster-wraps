@@ -21,17 +21,26 @@ export default function Receipt({ sale, settings }: { sale: SaleReceipt; setting
       <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Date</span><span>{dateTime(sale.created_at)}</span></div>
       {sale.cashier ? <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Cashier</span><span>{sale.cashier}</span></div> : null}
       <div style={line} />
-      {sale.lines.map((l, i) => (
+      {sale.lines.map((l, i) => Number(l.unit_price) === 0 && Number(l.line_total) === 0 && l.name.startsWith(' ') ? (
+        // A soup served with the swallow above it: no charge.
+        <div key={i} style={{ marginTop: '-2px', marginBottom: '3px' }}>{l.name}</div>
+      ) : (
         <div key={i} style={{ marginBottom: '3px' }}>
           <div style={{ fontWeight: 700 }}>{l.name}</div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span>{l.quantity} x {naira(l.unit_price)}</span><span>{naira(Number(l.line_total) + Number(l.discount ?? 0))}</span>
           </div>
           {Number(l.discount ?? 0) > 0 ? (
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>  Offer</span><span>-{naira(l.discount)}</span></div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>  Less</span><span>-{naira(l.discount)}</span></div>
           ) : null}
         </div>
       ))}
+      {Number(sale.discount ?? 0) > 0 || sale.staff ? (
+        <div style={{ marginTop: '4px' }}>
+          {sale.staff ? <div>Staff sale: {sale.staff}</div> : null}
+          {Number(sale.discount ?? 0) > 0 ? <div>Discount {naira(sale.discount)}{sale.discount_reason && !sale.discount_reason.startsWith('Staff:') ? ` (${sale.discount_reason})` : ''}</div> : null}
+        </div>
+      ) : null}
       <div style={line} />
       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '16px', fontWeight: 800 }}><span>TOTAL</span><span>{naira(sale.total)}</span></div>
       <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Paid by</span><span>{METHOD[sale.payment_method]}</span></div>
@@ -67,7 +76,8 @@ export function receiptText(sale: SaleReceipt, s: Pick<Settings, 'business_name'
     s.business_name,
     `Receipt ${receiptNo(sale.receipt_no)} · ${dateTime(sale.created_at)}`,
     '',
-    ...sale.lines.map((l) => `${l.quantity} x ${l.name}  ${naira(l.line_total)}`),
+    ...sale.lines.map((l) => (Number(l.unit_price) === 0 && l.name.startsWith(' ') ? l.name : `${l.quantity} x ${l.name}  ${naira(l.line_total)}`)),
+    ...(Number(sale.discount ?? 0) > 0 ? [`Discount ${naira(sale.discount)}`] : []),
     '',
     `TOTAL ${naira(sale.total)} (${METHOD[sale.payment_method]})`,
     ...(sale.payment_method === 'credit' && sale.debtor ? [`Customer: ${sale.debtor}`, ...(sale.debtor_balance != null ? [`Now owes: ${naira(sale.debtor_balance)}`] : [])] : []),

@@ -55,7 +55,7 @@ export const NAV: Record<Role, NavItem[]> = {
   ],
   data_entry: [
     { href: '/entry', label: 'Entry', icon: 'edit' },
-    { href: '/kitchen', label: 'Kitchen', icon: 'pot' },
+    { href: '/kitchen', label: 'Post to Till', icon: 'pot' },
     { href: '/entry/expenses', label: 'Expenses', icon: 'money' },
     { href: '/more', label: 'More', icon: 'more' },
   ],

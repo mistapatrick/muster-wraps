@@ -88,12 +88,14 @@ export async function middleware(request: NextRequest) {
     return redirect('/login', true)
   }
 
-  // Role is cached in an HttpOnly cookie so the profile is read once per session, not on every request.
-  let role = request.cookies.get(ROLE)?.value
-  if (!role) {
+  // Role is cached in an HttpOnly cookie for a minute, so a role the owner changes (or an account switched off)
+  // takes effect within a minute without the person signing out.
+  const [cached, at] = (request.cookies.get(ROLE)?.value ?? '').split('|')
+  let role = cached
+  if (!role || !(Date.now() - Number(at) < 60_000)) {
     const { data } = await supabase.from('profiles').select('role, active').eq('id', user.id).maybeSingle()
     role = data?.active ? (data.role as string) : 'none'
-    response.cookies.set(ROLE, role, cookieOpts)
+    response.cookies.set(ROLE, `${role}|${Date.now()}`, cookieOpts)
   }
 
   // Server-side idle timeout for every role except the cashier.

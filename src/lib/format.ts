@@ -20,6 +20,38 @@ export function lineTotal(qty: number, price: number, dealQty?: number | null, d
 }
 export const offerText = (dealQty?: number | null, dealPrice?: number | null) =>
   dealQty && dealPrice != null ? `${dealQty} for ${naira(dealPrice)}` : ''
+/** Portions left, with a half shown as ½: 3.5 -> "3½". */
+export function portions(n: number) {
+  const whole = Math.floor(n + 1e-9)
+  const half = n - whole >= 0.5 - 1e-9
+  return whole === 0 && half ? '½' : `${whole}${half ? '½' : ''}`
+}
+
+/** One line in the till cart. A swallow can carry one soup, or two mixed half and half. */
+export interface CartLine { id: string; qty: number; half: boolean; soups: string[] }
+export const cartKey = (l: Pick<CartLine, 'id' | 'half' | 'soups'>) => `${l.id}|${l.half ? 'h' : 'f'}|${[...l.soups].sort().join(',')}`
+
+interface PriceItem {
+  id: string; price: number; deal_qty: number | null; deal_price: number | null
+  half_price?: number | null; staff_price?: number | null
+  companion_id?: string | null; companion_price?: number | null; companion_max?: number | null
+}
+/** The same prices the database works out: staff price, half price, companion price (Egg with Noodles), then offers. */
+export function priceLine(l: CartLine, m: PriceItem, cart: CartLine[], staff: boolean) {
+  const price = Number(m.price)
+  if (staff && m.staff_price != null) {
+    const unit = l.half ? Math.min(Number(m.half_price ?? Infinity), Math.round(Number(m.staff_price) * 50) / 100) : Number(m.staff_price)
+    return { unit, total: l.qty * unit }
+  }
+  if (l.half) return { unit: Number(m.half_price ?? 0), total: l.qty * Number(m.half_price ?? 0) }
+  if (m.companion_id && m.companion_price != null && m.companion_max) {
+    const partners = cart.filter((o) => o.id === m.companion_id).reduce((s, o) => s + o.qty, 0)
+    const cheap = Math.min(l.qty, m.companion_max * partners)
+    return { unit: price, total: cheap * Number(m.companion_price) + lineTotal(l.qty - cheap, price, m.deal_qty, m.deal_price) }
+  }
+  return { unit: price, total: lineTotal(l.qty, price, m.deal_qty, m.deal_price) }
+}
+
 /** Whole days between an ISO time and now, in Kaduna. */
 export function daysAgo(iso: string) {
   const a = new Date(today() + 'T12:00:00Z').getTime()

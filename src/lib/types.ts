@@ -7,12 +7,16 @@ export interface Profile { id: string; full_name: string; role: Role; active: bo
 export interface Settings {
   business_name: string; address: string; phone: string; receipt_footer: string
   gas_price_per_kg: number; target_markup_pct: number; sell_only_prepared: boolean
+  cashier_discount_max: number
 }
 
 export interface MenuItem {
   id: string; name: string; category: string; price: number
   counts_as_meal: boolean; active: boolean; sort_order: number
   deal_qty: number | null; deal_price: number | null
+  half_price?: number | null; staff_price?: number | null
+  with_soup?: boolean; is_soup?: boolean
+  companion_id?: string | null; companion_price?: number | null; companion_max?: number | null
 }
 export interface MenuCost extends MenuItem {
   unit_cost: number; profit: number; markup_pct: number | null; margin_pct: number | null
@@ -35,12 +39,13 @@ export interface RecipeLineCost {
   quantity: number; unit: string; line_cost: number
 }
 
-export interface SaleLine { name: string; quantity: number; unit_price: number; line_total: number; discount?: number }
+export interface SaleLine { name: string; quantity: number; unit_price: number; line_total: number; discount?: number; portion?: number }
 export interface SaleReceipt {
   id: string; receipt_no: number; total: number; payment_method: PayMethod
   amount_tendered: number; change_due: number; created_at: string; cashier?: string
   status?: 'completed' | 'void_requested' | 'void'; void_reason?: string
   debtor?: string | null; debtor_balance?: number | null
+  discount?: number; discount_reason?: string; staff?: string | null
   lines: SaleLine[]
 }
 

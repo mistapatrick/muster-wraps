@@ -5,6 +5,7 @@ import { supabase } from '@/lib/supabase/client'
 import { errorText, naira } from '@/lib/format'
 import { amountSchema, firstError, settingsSchema } from '@/lib/schemas'
 import { Button, Card, Field, Input, Loaded, NumberInput, PageTitle, q, useLoad, useToast } from '@/components/ui'
+import { useProfile } from '@/components/AppShell'
 
 interface Fixed { id: string; name: string; annual_amount: number }
 type S = { business_name: string; address: string; phone: string; receipt_footer: string; gas_price_per_kg: string; target_markup_pct: string }
@@ -21,6 +22,15 @@ export default function BusinessPage() {
   const [s, setS] = useState<S | null>(null)
   const [busy, setBusy] = useState(false)
   const [add, setAdd] = useState({ name: '', amount: '' })
+  const { role } = useProfile()
+  const isOwner = role === 'admin' || role === 'super_admin'
+  const [cap, setCap] = useState('')
+  useEffect(() => { if (data) setCap(String(data.settings.cashier_discount_max ?? 500)) }, [data])
+  async function saveCap() {
+    const r = firstError(amountSchema, cap)
+    if (r.error) return toast(r.error, 'error')
+    try { await q(supabase().rpc('set_cashier_discount_max', { p_amount: r.data })); toast('Saved'); reload() } catch (e) { toast(errorText(e), 'error') }
+  }
   useEffect(() => {
     if (data) setS({ business_name: String(data.settings.business_name), address: String(data.settings.address), phone: String(data.settings.phone), receipt_footer: String(data.settings.receipt_footer), gas_price_per_kg: String(data.settings.gas_price_per_kg), target_markup_pct: String(data.settings.target_markup_pct) })
   }, [data])
@@ -63,6 +73,16 @@ export default function BusinessPage() {
                 <Field label="Target markup (%)" hint="Items below this are flagged"><NumberInput value={s.target_markup_pct} onChange={(e) => setS({ ...s, target_markup_pct: e.target.value })} /></Field>
               </div>
               <Button size="lg" className="w-full" busy={busy} onClick={save}>Save</Button>
+              {isOwner ? (
+                <div className="border-t border-neutral-100 pt-3">
+                  <h2 className="font-bold">Discounts at the till</h2>
+                  <p className="mb-2 text-sm text-neutral-600">The most a cashier can take off one sale. You (the owner) have no limit. Every discount needs a reason and shows in the sales list.</p>
+                  <div className="flex gap-2">
+                    <NumberInput className="w-40" value={cap} onChange={(e) => setCap(e.target.value)} aria-label="Cashier discount limit" />
+                    <Button variant="dark" onClick={saveCap}>Save limit</Button>
+                  </div>
+                </div>
+              ) : null}
             </Card>
             <Card>
               <h2 className="font-bold">Fixed costs (budget)</h2>

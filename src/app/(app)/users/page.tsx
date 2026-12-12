@@ -68,7 +68,7 @@ export default function UsersPage() {
           <p className="text-sm text-neutral-600">{edit.email}</p>
           <Field label="Full name"><Input value={edit.full_name} onChange={(e) => setEdit({ ...edit, full_name: e.target.value })} maxLength={80} /></Field>
           {edit.id !== me.id ? (<>
-            <Field label="Role"><Select value={edit.role} onChange={(e) => setEdit({ ...edit, role: e.target.value as Role })}>{roles.map((r) => <option key={r} value={r}>{ROLE_LABEL[r]}</option>)}</Select></Field>
+            <Field label="Role" hint="Change it to move someone up or down. It takes effect on their phone within a minute; no need to sign them out."><Select value={edit.role} onChange={(e) => setEdit({ ...edit, role: e.target.value as Role })}>{roles.map((r) => <option key={r} value={r}>{ROLE_LABEL[r]}</option>)}</Select></Field>
             <Toggle label="Account is switched on" checked={edit.active} onChange={(v) => setEdit({ ...edit, active: v })} />
           </>) : <p className="text-sm text-neutral-600">You cannot change your own role or switch yourself off.</p>}
           <Field label="New password (leave empty to keep the current one)" hint="At least 10 characters."><Input type="text" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} maxLength={72} /></Field>
