@@ -271,7 +271,10 @@ A **new** Supabase project set up from the latest `01_schema.sql` already includ
 | 12 Dec 2026 | `12_update_till_options.sql` | Swallow sold on its own with one soup, or two mixed half and half, free (soup taken from the kitchen count, its cost added to the swallow); half plates; staff prices; money off a sale with a reason (cashier limit set by the owner); cheaper with another item (Egg with Noodles); Quick add for new items to sell |
 | 12 Dec 2026 | `12a_menu_changes.sql` (optional, after 12) | Replaces the "Swallow + Soup" combo items with separate swallows and soups; bottled Coke, Sprite and Fanta at ₦400; Egg ₦350, or ₦300 (up to 2) with Noodles. Lists what it changed |
 
-Run the update scripts **in order** (04 to 12, then 12a). If you ever run 04 again, run 05 to 12 again straight after it.
+| 12 Dec 2026 | `13_update_more_soups.sql` | A swallow can take any number of soups up to five, shared equally (two = half each, three = a third each) |
+| 12 Dec 2026 | `13a_swallows_and_soups.sql` (after 13) | Sets up every swallow (Semo, Garri, Akpu, Pounded Yam, Wheat) and soup (Egusi, Vegetable, Ogbono, Ora, Bitterleaf) by name and removes any remaining "Swallow + Soup" items. Lists what it did and what is missing |
+
+Run the update scripts **in order** (04 to 12, 12a, 13, then 13a). If you ever run 04 again, run 05 to 13 again straight after it.
 
 **After installing 12 and 12a:** read the table 12a shows. Anything marked NOT CHANGED is set by hand in Data Entry > Menu and Prices. Delete the old separate "(Half Plate)" items there too: half plates are now a size of the full item.
 
@@ -350,8 +353,10 @@ All but the Cashier are signed out after 15 minutes idle.
 | Update 6: Store + Data Entry role, owner-only kitchen corrections, payroll deductions | `supabase/09_update_roles_payroll.sql` (frozen as shipped) |
 | Update 7: Activity Log | `supabase/10_update_activity_log.sql` (frozen as shipped) |
 | Update 8: all spending on the Expenses screen | `supabase/11_update_all_spending.sql` (frozen as shipped) |
-| Update 9: soup and swallow, half plates, discounts, staff and companion prices, quick add | `supabase/12_update_till_options.sql` (built from `01_schema.sql`) |
+| Update 9: soup and swallow, half plates, discounts, staff and companion prices, quick add | `supabase/12_update_till_options.sql` (frozen as shipped) |
+| Update 10: up to five soups on one swallow | `supabase/13_update_more_soups.sql` (built from `01_schema.sql`) |
 | Menu changes of 12 Dec 2026 (optional) | `supabase/12a_menu_changes.sql` |
+| Swallows and soups set up by name | `supabase/13a_swallows_and_soups.sql` |
 | Delete test data, keep setup | `supabase/90_delete_test_data.sql` calls `private.delete_test_data()`, which the app cannot reach |
 | Safe-retry references in the app | `src/lib/ref.ts` |
 | Support line text and number | `src/lib/brand.ts` |

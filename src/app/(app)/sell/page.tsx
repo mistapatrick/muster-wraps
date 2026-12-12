@@ -157,8 +157,10 @@ export default function SellPage() {
     const line = { id: pick.item.id, half: pick.half, soups: pick.soups }
     if (fits(line, pick.qty)) { add(line, pick.qty); setPick(null) }
   }
+  // Only soups the kitchen or Data Entry has posted to the till (and any already chosen) are offered.
+  const postedSoups = soups.filter((sp) => pick?.soups.includes(sp.id) || free(sp.id) > 0)
   function toggleSoup(id: string) {
-    setPick((p) => p && ({ ...p, soups: p.soups.includes(id) ? p.soups.filter((x) => x !== id) : p.soups.length >= 2 ? [p.soups[1], id] : [...p.soups, id] }))
+    setPick((p) => p && ({ ...p, soups: p.soups.includes(id) ? p.soups.filter((x) => x !== id) : p.soups.length >= 5 ? p.soups : [...p.soups, id] }))
   }
 
   async function chooseBuyer(b: 'customer' | 'staff') {
@@ -306,7 +308,7 @@ export default function SellPage() {
             <li key={l.key} className="flex items-center gap-2 py-2">
               <div className="min-w-0 flex-1">
                 <p className="truncate font-semibold">{l.item.name}{l.half ? ' (Half)' : ''}</p>
-                {l.soupNames.length ? <p className="text-xs text-neutral-700">with {l.soupNames.join(' + ')}{l.soupNames.length > 1 ? ' (half each)' : ''}</p> : null}
+                {l.soupNames.length ? <p className="text-xs text-neutral-700">with {l.soupNames.join(' + ')}{l.soupNames.length === 2 ? ' (half each)' : l.soupNames.length > 2 ? ` (1/${l.soupNames.length} each)` : ''}</p> : null}
                 <p className="tabular text-sm text-neutral-600">{naira(l.unit)} each · {naira(l.total)}</p>
                 {l.saved > 0 ? <p className="text-xs font-semibold text-ring">{staff && l.item.staff_price != null ? 'Staff price' : l.item.companion_id ? 'With ' + (byId.get(l.item.companion_id)?.name ?? 'companion') : 'Offer ' + offerText(l.item.deal_qty, l.item.deal_price)}: saves {naira(l.saved)}</p> : null}
               </div>
@@ -410,22 +412,26 @@ export default function SellPage() {
             ) : null}
             {pick.item.with_soup ? (
               <div>
-                <p className="mb-1 text-sm font-semibold">Soup (free). Tap one, or two to mix half and half.</p>
+                <p className="mb-1 text-sm font-semibold">Soup (free). Tap one soup, or tap more to mix them.</p>
                 <div className="flex flex-wrap gap-2">
-                  {soups.map((sp) => {
+                  {postedSoups.map((sp) => {
                     const on = pick.soups.includes(sp.id)
                     const f = free(sp.id)
                     return (
-                      <button key={sp.id} type="button" onClick={() => toggleSoup(sp.id)} disabled={!on && f <= 0}
-                        className={`min-h-11 rounded-full px-4 text-sm font-semibold ${on ? 'bg-ink text-white' : f <= 0 ? 'border border-neutral-200 bg-neutral-100 text-neutral-400' : 'border border-neutral-300 bg-white'}`}>
-                        {sp.name}{f === Infinity ? '' : ` · ${portions(Math.max(f, 0))}`}
+                      <button key={sp.id} type="button" onClick={() => toggleSoup(sp.id)}
+                        className={`min-h-11 rounded-full px-4 text-sm font-semibold ${on ? 'bg-ink text-white' : 'border border-neutral-300 bg-white'}`}>
+                        {on ? '✓ ' : ''}{sp.name}{f === Infinity ? '' : ` · ${portions(Math.max(f, 0))} left`}
                       </button>
                     )
                   })}
-                  {!soups.length ? <p className="text-sm text-neutral-600">No soups on the menu yet. The admin ticks &quot;This is a soup&quot; in Menu and Prices.</p> : null}
+                  {!postedSoups.length ? <p className="text-sm text-neutral-600">No soup has been posted to the till. Ask the kitchen to post soup, or sell the swallow on its own.</p> : null}
                 </div>
-                {pick.soups.length === 2 ? <p className="mt-1 text-xs text-neutral-600">Half of each soup is taken from the kitchen count.</p> : null}
-                {!pick.soups.length ? <p className="mt-1 text-xs text-neutral-600">No soup chosen: the swallow is sold on its own.</p> : null}
+                {pick.soups.length > 1 ? (
+                  <p className="mt-1 text-xs text-neutral-600">
+                    Mixed: {pick.soups.length === 2 ? 'half' : `1/${pick.soups.length}`} of a portion of each soup per plate is taken from the kitchen count.
+                  </p>
+                ) : null}
+                {!pick.soups.length && postedSoups.length ? <p className="mt-1 text-xs text-neutral-600">No soup chosen: the swallow is sold on its own.</p> : null}
               </div>
             ) : null}
             <div className="flex items-center gap-3">

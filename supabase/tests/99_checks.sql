@@ -266,9 +266,10 @@ select pg_temp.ok(jsonb_array_length(prepared_balances()) > 5, 'kitchen balance 
 select pg_temp.as_user(3);
 select open_shift(2000, 'Kitchen test') ->> 'opening_float' as float;
 select (menu_availability()->'items'->>(select id::text from menu_items where name='Jollof Rice')) as jollof_available,
-       (menu_availability()->'items'->>(select id::text from menu_items where name='Egusi + Semo')) as egusi_semo_available,
+       (menu_availability()->'items'->>(select id::text from menu_items where name='Semo')) as semo_available,
        (menu_availability()->'items'->>(select id::text from menu_items where name='Bottle Coke')) as coke_available;
-select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Egusi + Semo'))::int = 3, 'Egusi + Semo limited by the soup (3)');
+select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Semo'))::numeric = 10, 'Semo shows 10 ready');
+select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Egusi Soup'))::numeric = 3, 'Egusi Soup shows 3 ready');
 select create_sale(pg_temp.cart('Jollof Rice', 2), 'cash', 2400) ->> 'total' as jollof_cash_sale;
 select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Jollof Rice'))::int = 3, 'Jollof counted down to 3');
 select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 4), 'cash', 10000)$$, 'cannot sell more Jollof than prepared', 'Not enough Jollof Rice ready: 3 left%');
@@ -495,7 +496,7 @@ select pg_temp.ok((select not active from menu_items where name='Jollof Rice'), 
 update menu_items set active = true where name = 'Jollof Rice';
 select pg_temp.ok(delete_item('menu', (select id from menu_items where name='Moi Moi'))->>'result' = 'deleted', 'never-sold menu item deleted');
 select pg_temp.ok(not exists (select 1 from menu_items where name='Moi Moi'), 'Moi Moi gone');
-select pg_temp.fails($$select delete_item('recipe', pg_temp.rid('Egusi Soup'))$$, 'recipe used by menu items refused', '%used by the menu item(s): Egusi + %');
+select pg_temp.fails($$select delete_item('recipe', pg_temp.rid('Egusi Soup'))$$, 'recipe used by menu items refused', '%used by the menu item(s): Egusi Soup%');
 select pg_temp.fails($$select delete_item('recipe', pg_temp.rid('Meat Stock'))$$, 'sub-recipe in use refused', '%used inside the recipe(s)%');
 select pg_temp.ok(delete_item('recipe', pg_temp.rid('Moi Moi'))->>'result' = 'deleted', 'recipe no longer on the menu and never cooked: deleted');
 select pg_temp.fails($$select delete_item('material', (select id from materials where name='Rice'))$$, 'material in recipes refused', '%used in the recipe(s)%');
@@ -584,6 +585,102 @@ select pg_temp.as_user(1);
 select pg_temp.ok((select count(*) from audit_log) > 0, 'super admin reads the log');
 reset role;
 
+\echo '== SOUP AND SWALLOW, HALF PLATES, DISCOUNTS, COMPANION PRICE, QUICK ADD =='
+reset role;
+update public.recipes set ready_qty = 10 where name in ('Semo','Egusi Soup','Ogbono Soup','Vegetable Soup','Jollof Rice');
+update public.menu_items set half_price = 600, staff_price = 800 where name = 'Jollof Rice';
+update public.menu_items set price = 800, staff_price = 500 where name = 'Ogbono Soup';
+update public.settings set cashier_discount_max = 500;
+create function pg_temp.line(p text, q int, half boolean default false, soups text[] default '{}') returns jsonb language sql as $$
+  select jsonb_build_object('menu_item_id', (select id from public.menu_items where name = p), 'quantity', q, 'half', half,
+    'soups', (select coalesce(jsonb_agg((select id from public.menu_items where name = x)), '[]') from unnest(soups) x)) $$;
+set role authenticated;
+select pg_temp.as_user(3);
+select coalesce((select 1 from shifts where cashier_id = auth.uid() and closed_at is null), (open_shift(0)->>'opening_float')::numeric::int) as shift_open;
+
+select create_sale(jsonb_build_array(pg_temp.line('Semo', 1, false, array['Egusi Soup','Ogbono Soup'])), 'cash', 1000) as mix \gset
+select pg_temp.ok((:'mix'::jsonb->>'total')::numeric = 1000, 'swallow with two soups costs the swallow price only');
+select pg_temp.ok(jsonb_array_length(:'mix'::jsonb->'lines') = 3 and :'mix'::jsonb->'lines'->1->>'name' = '  with Egusi Soup (half)', 'receipt lists each soup, half each', :'mix'::jsonb->'lines'->1->>'name');
+select pg_temp.ok(pg_temp.ready('Semo') = 9 and pg_temp.ready('Egusi Soup') = 9.5 and pg_temp.ready('Ogbono Soup') = 9.5, 'half of each soup taken from the kitchen');
+reset role;
+select pg_temp.ok((select unit_cost from public.sale_lines l where l.sale_id = (:'mix'::jsonb->>'id')::uuid and l.portion = 1)
+  = round(private.menu_item_cost((select id from public.menu_items where name = 'Semo'))
+     + 0.5 * private.menu_item_cost((select id from public.menu_items where name = 'Egusi Soup'))
+     + 0.5 * private.menu_item_cost((select id from public.menu_items where name = 'Ogbono Soup')), 2), 'the soup cost is counted in the swallow');
+select pg_temp.ok((select sum(unit_cost) from public.sale_lines l where l.sale_id = (:'mix'::jsonb->>'id')::uuid and l.portion < 1) = 0, 'soup lines carry no price and no cost');
+set role authenticated;
+select pg_temp.as_user(3);
+select create_sale(jsonb_build_array(pg_temp.line('Semo', 2, false, array['Vegetable Soup'])), 'cash', 2000) ->> 'total' as one_soup;
+select pg_temp.ok(pg_temp.ready('Vegetable Soup') = 8, 'two plates with one soup take two portions');
+select create_sale(jsonb_build_array(pg_temp.line('Semo', 3, false, array['Egusi Soup','Ogbono Soup','Vegetable Soup'])), 'cash', 3000) as three \gset
+select pg_temp.ok((:'three'::jsonb->>'total')::numeric = 3000 and :'three'::jsonb->'lines'->1->>'name' = '  with Egusi Soup (1/3)', 'three soups: a third of each', :'three'::jsonb->'lines'->1->>'name');
+select pg_temp.ok(pg_temp.ready('Egusi Soup') = 8.5 and pg_temp.ready('Ogbono Soup') = 8.5 and pg_temp.ready('Vegetable Soup') = 7 and pg_temp.ready('Semo') = 4,
+  '3 plates with three soups take one portion of each soup');
+select pg_temp.fails($$select create_sale(jsonb_build_array(pg_temp.line('Semo', 1, false, array['Egusi Soup','Ogbono Soup','Vegetable Soup','Egusi Soup'])), 'cash', 1000)$$, 'a soup listed twice refused', 'Choose each soup only once%');
+select pg_temp.fails($$select create_sale(jsonb_build_array(pg_temp.line('Semo', 1, false, array['Egusi Soup','Egusi Soup'])), 'cash', 1000)$$, 'same soup twice refused', 'Choose each soup only once%');
+select pg_temp.fails($$select create_sale(jsonb_build_array(pg_temp.line('Semo', 1, true)), 'cash', 1000)$$, 'no half plate without a half price', '%not sold as a half plate%');
+select pg_temp.fails($$select create_sale(jsonb_build_array(pg_temp.line('Jollof Rice', 1, false, array['Egusi Soup'])), 'cash', 2000)$$, 'soup only with a swallow', '%not served with soup%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Egusi Soup', 1), 'cash', 1000)$$, 'a soup with no price of its own is refused alone', '%no price on its own%');
+select pg_temp.ok((create_sale(pg_temp.cart('Ogbono Soup', 1), 'cash', 800)->>'total')::numeric = 800, 'soup alone at its own price');
+
+\echo '-- Half plates'
+select pg_temp.ok((create_sale(jsonb_build_array(pg_temp.line('Jollof Rice', 2, true)), 'cash', 1200)->>'total')::numeric = 1200, 'two half plates at N600');
+select pg_temp.ok(pg_temp.ready('Jollof Rice') = 9, 'two halves take one plate');
+reset role;
+update public.recipes set ready_qty = 0.5 where name = 'Jollof Rice';
+set role authenticated;
+select pg_temp.as_user(3);
+select pg_temp.ok((menu_availability()->'items'->>(select id::text from menu_items where name='Jollof Rice'))::numeric = 0.5, 'half a plate left shows as 0.5');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'cash', 1200)$$, 'a full plate refused when only half is left', 'Not enough Jollof Rice%');
+select create_sale(jsonb_build_array(pg_temp.line('Jollof Rice', 1, true)), 'cash', 600) ->> 'total' as last_half;
+select pg_temp.ok(pg_temp.ready('Jollof Rice') = 0, 'last half sold');
+reset role;
+update public.recipes set ready_qty = 10 where name = 'Jollof Rice';
+set role authenticated;
+select pg_temp.as_user(3);
+
+\echo '-- Staff prices and discounts'
+select pg_temp.ok(jsonb_array_length(to_jsonb(array(select name from staff_for_till()))) >= 1, 'cashier sees staff names for a staff sale');
+select create_sale(pg_temp.cart('Ogbono Soup', 2), 'cash', 1000, null, null, 0, '', (select id from staff_for_till() limit 1)) as staff_sale \gset
+select pg_temp.ok((:'staff_sale'::jsonb->>'total')::numeric = 1000, 'staff pay the staff price for soup (2 x N500)');
+select pg_temp.ok((select staff_id is not null and discount_reason like 'Staff: %' from sales where id = (:'staff_sale'::jsonb->>'id')::uuid), 'sale marked as a staff sale');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'cash', 1200, null, null, 0, '', gen_random_uuid())$$, 'unknown staff refused', 'Choose a member of staff%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'cash', 1200, null, null, 300, '')$$, 'discount needs a reason', 'Give a reason%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'cash', 1200, null, null, 600, 'Regular customer')$$, 'cashier capped at N500', 'A cashier can take off up to%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'cash', 1200, null, null, 1300, 'Too much')$$, 'discount above the sale refused', 'The discount is more than the sale%');
+select create_sale(jsonb_build_array(pg_temp.item('Jollof Rice'), pg_temp.item('Ogbono Soup')), 'cash', 1500, null, null, 500, 'Regular customer') as disc \gset
+select pg_temp.ok((:'disc'::jsonb->>'total')::numeric = 1500 and (:'disc'::jsonb->>'discount')::numeric = 500, 'N500 off N2,000');
+select pg_temp.ok((select sum(line_total) from sale_lines where sale_id = (:'disc'::jsonb->>'id')::uuid) = 1500
+  and (select line_total from sale_lines where sale_id = (:'disc'::jsonb->>'id')::uuid and name = 'Jollof Rice') = 900, 'discount spread over the lines (Jollof 900, soup 600)');
+select pg_temp.fails($$select set_cashier_discount_max(100000)$$, 'cashier cannot raise the limit', 'Only the owner%');
+
+\echo '-- Quick add, posting by Data Entry, companion price (Egg with Noodles)'
+select pg_temp.fails($$select create_sale_item('Sprite', 'Drinks', 400, 'resale')$$, 'cashier cannot add items', 'Not allowed');
+select pg_temp.as_user(5);
+select create_sale_item('Sprite', 'Drinks', 400, 'resale', '', 'Crate of 12', 4800, 12, null, '44444444-1200-4000-8000-000000000001') as sprite \gset
+select pg_temp.ok(create_sale_item('Sprite', 'Drinks', 400, 'resale', '', 'Crate of 12', 4800, 12, null, '44444444-1200-4000-8000-000000000001') = :'sprite'::uuid, 'quick add retry made it once');
+select pg_temp.fails($$select create_sale_item('sprite', 'Drinks', 400, 'resale')$$, 'same name refused', '%already on the menu%');
+select create_sale_item('Plain Noodles', 'Meals', 1000, 'cooked', 'Plate') as noodles \gset
+select create_sale_item('Fried Egg', 'Proteins', 350, 'cooked', 'Piece') as egg \gset
+select pg_temp.ok((select count(*) from menu_item_components where menu_item_id in (:'sprite', :'noodles', :'egg')) = 3, 'each quick-add item is linked for the till');
+update menu_items set companion_id = :'noodles', companion_price = 300, companion_max = 2 where id = :'egg';
+select record_production((select id from materials where name = 'Sprite'), 6, 'From store');
+select record_production(pg_temp.rid('Plain Noodles'), 5);
+select record_production(pg_temp.rid('Fried Egg'), 10);
+select pg_temp.ok((select ready_qty from materials where name = 'Sprite') = 6, 'data entry posted Sprite to the till');
+select pg_temp.as_user(3);
+select pg_temp.ok((create_sale(pg_temp.cart('Sprite', 2), 'cash', 800)->>'total')::numeric = 800, 'Sprite sells at N400');
+select pg_temp.ok((create_sale(jsonb_build_array(pg_temp.line('Plain Noodles', 1), pg_temp.line('Fried Egg', 2)), 'cash', 1600)->>'total')::numeric = 1600, 'noodles + 2 eggs = 1,000 + 2 x 300');
+select pg_temp.ok((create_sale(jsonb_build_array(pg_temp.line('Plain Noodles', 1), pg_temp.line('Fried Egg', 3)), 'cash', 2000)->>'total')::numeric = 1950, 'third egg at the full N350');
+select pg_temp.ok((create_sale(pg_temp.cart('Fried Egg', 1), 'cash', 350)->>'total')::numeric = 350, 'egg alone N350');
+
+\echo '-- Voiding a swallow returns its soup'
+select request_void((:'mix'::jsonb->>'id')::uuid, 'Customer changed mind');
+select pg_temp.as_user(2);
+select decide_void((:'mix'::jsonb->>'id')::uuid, true);
+select pg_temp.ok(pg_temp.ready('Egusi Soup') = 9 and pg_temp.ready('Semo') = 5, 'voided sale puts the swallow and soup back', pg_temp.ready('Egusi Soup')::text);
+reset role;
+
 \echo '== DELETE TEST DATA =='
 set role authenticated;
 select pg_temp.as_user(1);
@@ -594,7 +691,7 @@ select private.delete_test_data('DELETE ALL TEST DATA');
 select pg_temp.ok((select count(*) from sales) + (select count(*) from shifts) + (select count(*) from stock_movements) + (select count(*) from prepared_movements)
   + (select count(*) from debtors) + (select count(*) from expenses) + (select count(*) from pay_runs) + (select count(*) from capital_entries)
   + (select count(*) from audit_log) + (select count(*) from issue_batches) = 0, 'activity cleared');
-select pg_temp.ok((select count(*) from menu_items) = 24 and (select count(*) from recipes) = 20 and (select count(*) from materials) = 53
+select pg_temp.ok((select count(*) from menu_items) = 24 and (select count(*) from recipes) = 22 and (select count(*) from materials) = 54
   and (select count(*) from staff) = 2 and (select count(*) from profiles) = 7, 'setup kept: menu, recipes, materials, staff, logins');
 select pg_temp.ok((select sum(stock_qty) + sum(ready_qty) from materials) = 0 and (select sum(ready_qty) from recipes) = 0, 'stock and kitchen balances back to zero');
 select pg_temp.ok((select price from menu_items where name = 'Jollof Rice') = 1200, 'prices kept');
