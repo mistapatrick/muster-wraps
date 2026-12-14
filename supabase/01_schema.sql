@@ -1161,20 +1161,23 @@ begin
   update _cart k set unit_price = case
       when v_staff_id is not null and k.staff_price is not null then
         case when k.half then least(k.half_price, round(k.staff_price / 2, 2)) else k.staff_price end
-      when k.half then k.half_price else k.price end;
+      when k.half then k.half_price else k.price end
+   where true;
   update _cart k set line_total = case
       when v_staff_id is not null and k.staff_price is not null then k.quantity * k.unit_price
       when k.half then k.quantity * k.unit_price
       when k.companion_id is not null then
         k.comp_n * k.companion_price + private.line_total(k.quantity - k.comp_n, k.price, k.deal_qty, k.deal_price)
-      else private.line_total(k.quantity, k.price, k.deal_qty, k.deal_price) end;
+      else private.line_total(k.quantity, k.price, k.deal_qty, k.deal_price) end
+   where true;   -- Supabase refuses an UPDATE with no WHERE, even on a temporary table
   select string_agg(name, ', ') into v_bad from _cart where is_soup and unit_price = 0;
   if v_bad is not null then
     raise exception '% has no price on its own yet. Serve it with a swallow, or ask the admin to set a price for it alone.', v_bad;
   end if;
   -- Cost of the plate includes the soup served with it.
   update _cart k set cost = round(private.menu_item_cost(k.menu_item_id) * k.portion
-      + coalesce((select sum(private.menu_item_cost(s.menu_item_id) * s.portion) from _soup s where s.ln = k.ln), 0), 2);
+      + coalesce((select sum(private.menu_item_cost(s.menu_item_id) * s.portion) from _soup s where s.ln = k.ln), 0), 2)
+   where true;
 
   select sum(line_total) into v_sub from _cart;
   v_disc := round(coalesce(p_discount, 0), 2);
