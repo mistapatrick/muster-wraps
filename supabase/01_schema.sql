@@ -487,11 +487,23 @@ begin
       from public.expenses e left join public.profiles p on p.id = e.created_by
      where e.expense_date between p_from and p_to
     union all
-    select r.pay_date, 'salaries', 'Salaries and wages', 'Pay run ' || to_char(r.period_month, 'Mon YYYY'),
-           sum(l.net), r.account::text, null, r.created_at
-      from public.pay_runs r join public.pay_run_lines l on l.run_id = r.id
-     where public.is_admin() and r.status = 'approved' and r.pay_date between p_from and p_to
-     group by r.id
+    select case when y.method = 'cheque' then y.status_on else y.paid_on end, 'salaries', 'Salaries and wages',
+           to_char(r.period_month, 'Mon YYYY') || ' salary: ' || st.name
+             || case y.method when 'cheque' then ' (cheque ' || y.cheque_no || ')' when 'transfer' then ' (transfer)' else ' (cash)' end,
+           y.amount, case when y.method = 'cash' then 'cash' else 'bank' end, p.full_name, y.created_at
+      from public.salary_payments y join public.pay_runs r on r.id = y.run_id join public.staff st on st.id = y.staff_id
+      left join public.profiles p on p.id = y.created_by
+     where public.is_admin() and y.status in ('paid','cleared')
+       and (case when y.method = 'cheque' then y.status_on else y.paid_on end) between p_from and p_to
+    union all
+    select a.day, 'salaries', 'Staff transport', count(*) || ' staff present', sum(a.transport_paid), 'cash', null, max(a.created_at)
+      from public.staff_attendance a
+     where public.is_admin() and a.transport_paid > 0 and a.day between p_from and p_to group by a.day
+    union all
+    select t.paid_on, 'salaries', 'PAYE, pension and other remittances', upper(t.kind) || case when t.reference <> '' then ' ' || t.reference else '' end,
+           t.amount, t.account::text, p.full_name, t.created_at
+      from public.statutory_remittances t left join public.profiles p on p.id = t.created_by
+     where public.is_admin() and t.paid_on between p_from and p_to
     union all
     select a.advance_date, 'salaries', 'Salary advances', '', a.amount, a.account::text, null, a.created_at
       from public.salary_advances a
@@ -926,6 +938,7 @@ create table public.sales (
   created_at timestamptz not null default now(),
   discount numeric(14,2) not null default 0 check (discount >= 0),   -- money taken off the whole sale
   discount_reason text not null default '' check (char_length(discount_reason) <= 200),
+  staff_meal boolean not null default false,          -- a free staff meal (the discount is the meal's value at menu prices)
   constraint sales_credit_needs_debtor check ((payment_method::text = 'credit') = (debtor_id is not null))
 );
 create index on public.sales (created_at);
@@ -1091,14 +1104,15 @@ end $$;
 -- One sale. Each cart line is {menu_item_id, quantity, half, soups}: half = a half plate (needs a half price);
 -- soups = the soups served free with a swallow, shared equally (two = half of each, three = a third of each). Staff prices apply when p_staff is set,
 -- and p_discount takes money off the whole sale with a reason (a cashier is capped; the owner is not).
+-- p_staff_meal: a free meal for that staff member, up to their daily limit at menu prices.
 create function public.create_sale(p_items jsonb, p_method public.pay_method, p_tendered numeric default 0,
   p_ref uuid default null, p_debtor uuid default null, p_discount numeric default 0, p_discount_reason text default '',
-  p_staff uuid default null)
+  p_staff uuid default null, p_staff_meal boolean default false)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare
   v_shift uuid; v_sale public.sales; v_total numeric; v_sub numeric; v_disc numeric := 0; v_n int; v_found int; c record;
   v_prev jsonb; v_result jsonb; v_unlinked text; v_debtor public.debtors; v_owed numeric := 0; v_reason text;
-  v_staff_id uuid; v_staff_name text; v_cap numeric; v_big int; v_bad text;
+  v_staff_id uuid; v_staff_name text; v_staff_prices boolean := false; v_meal_limit numeric; v_meal_used numeric; v_cap numeric; v_big int; v_bad text;
 begin
   if not public.is_till() then raise exception 'Not allowed'; end if;
   -- A repeat of a sale that was already saved returns the original receipt.
@@ -1112,6 +1126,14 @@ begin
   if p_staff is not null then
     select id, name into v_staff_id, v_staff_name from public.staff where id = p_staff and active;
     if v_staff_id is null then raise exception 'Choose a member of staff from the list'; end if;
+  end if;
+  -- A staff meal is free up to the person's daily limit, valued at menu prices. Otherwise a staff sale uses staff prices.
+  if coalesce(p_staff_meal, false) then
+    if v_staff_id is null then raise exception 'Choose who the staff meal is for'; end if;
+    if coalesce(p_discount, 0) > 0 then raise exception 'A staff meal is already free: leave Money off empty'; end if;
+    p_method := 'cash'; p_tendered := 0; p_debtor := null;
+  else
+    v_staff_prices := v_staff_id is not null;
   end if;
 
   create temp table _cart on commit drop as
@@ -1159,12 +1181,12 @@ begin
    where k.companion_id is not null and not k.half;
   -- Prices: staff price, then a half price, then the companion price (Egg with Noodles), then multi-buy offers.
   update _cart k set unit_price = case
-      when v_staff_id is not null and k.staff_price is not null then
+      when v_staff_prices and k.staff_price is not null then
         case when k.half then least(k.half_price, round(k.staff_price / 2, 2)) else k.staff_price end
       when k.half then k.half_price else k.price end
    where true;
   update _cart k set line_total = case
-      when v_staff_id is not null and k.staff_price is not null then k.quantity * k.unit_price
+      when v_staff_prices and k.staff_price is not null then k.quantity * k.unit_price
       when k.half then k.quantity * k.unit_price
       when k.companion_id is not null then
         k.comp_n * k.companion_price + private.line_total(k.quantity - k.comp_n, k.price, k.deal_qty, k.deal_price)
@@ -1180,13 +1202,22 @@ begin
    where true;
 
   select sum(line_total) into v_sub from _cart;
+  if coalesce(p_staff_meal, false) then
+    select meal_limit into v_meal_limit from public.staff where id = v_staff_id;
+    v_meal_used := private.meals_today(v_staff_id);
+    if v_meal_used + v_sub > v_meal_limit then
+      raise exception '% has % of free meal left today (the limit is %). Sell the rest as a normal staff sale.',
+        v_staff_name, private.naira(greatest(v_meal_limit - v_meal_used, 0)), private.naira(v_meal_limit);
+    end if;
+    p_discount := v_sub; p_discount_reason := 'Staff meal: ' || v_staff_name;
+  end if;
   v_disc := round(coalesce(p_discount, 0), 2);
   v_reason := trim(coalesce(p_discount_reason, ''));
   if v_disc < 0 then raise exception 'A discount cannot be below zero'; end if;
   if v_disc > v_sub then raise exception 'The discount is more than the sale (%)', private.naira(v_sub); end if;
   if v_disc > 0 then
     if char_length(v_reason) < 3 then raise exception 'Give a reason for the discount'; end if;
-    if not public.is_admin() then
+    if not public.is_admin() and not coalesce(p_staff_meal, false) then
       select cashier_discount_max into v_cap from public.settings where id = 1;
       if v_disc > v_cap then
         raise exception 'A cashier can take off up to % on a sale. Ask the owner for more.', private.naira(v_cap);
@@ -1224,9 +1255,9 @@ begin
   end if;
 
   insert into public.sales (shift_id, cashier_id, total, payment_method, amount_tendered, change_due, debtor_id,
-                            discount, discount_reason, staff_id)
+                            discount, discount_reason, staff_id, staff_meal)
   values (v_shift, auth.uid(), v_total, p_method, p_tendered, greatest(p_tendered - v_total, 0), p_debtor,
-          v_disc, left(v_reason, 200), v_staff_id)
+          v_disc, left(v_reason, 200), v_staff_id, coalesce(p_staff_meal, false))
   returning * into v_sale;
 
   insert into public.sale_lines (sale_id, menu_item_id, name, quantity, unit_price, unit_cost, line_total, discount, portion)
@@ -1267,7 +1298,7 @@ begin
     'cashier', (select full_name from public.profiles where id = auth.uid()),
     'debtor', v_debtor.name,
     'debtor_balance', case when v_debtor.id is not null then v_owed + v_total end,
-    'discount', v_sale.discount, 'discount_reason', v_sale.discount_reason, 'staff', v_staff_name,
+    'discount', v_sale.discount, 'discount_reason', v_sale.discount_reason, 'staff', v_staff_name, 'staff_meal', v_sale.staff_meal,
     'lines', (select jsonb_agg(jsonb_build_object('name', name, 'quantity', quantity,
               'unit_price', unit_price, 'line_total', line_total, 'discount', discount, 'portion', portion) order by id)
               from public.sale_lines where sale_id = v_sale.id));
@@ -1377,14 +1408,16 @@ begin
       'pos', coalesce(sum(total) filter (where status <> 'void' and payment_method = 'pos'), 0),
       'credit', coalesce(sum(total) filter (where status <> 'void' and payment_method::text = 'credit'), 0),
       'repayments_cash', (select coalesce(sum(amount), 0) from public.debt_repayments where shift_id = s.id and method = 'cash'),
-      'repayments_other', (select coalesce(sum(amount), 0) from public.debt_repayments where shift_id = s.id and method <> 'cash'))
+      'repayments_other', (select coalesce(sum(amount), 0) from public.debt_repayments where shift_id = s.id and method <> 'cash'),
+      'transport_paid', (select coalesce(sum(transport_paid), 0) from public.staff_attendance where shift_id = s.id),
+      'attendance_done', exists (select 1 from public.staff_attendance where day = private.today()))
     from public.sales where shift_id = s.id);
 end $$;
 
--- Shared closing logic. Expected cash = opening float + cash sales + cash paid in by debtors.
+-- Shared closing logic. Expected cash = opening float + cash sales + cash paid in by debtors - staff transport paid out.
 create function private.do_close_shift(p_shift uuid, p_counted numeric, p_left numeric, p_note text)
 returns jsonb language plpgsql security definer set search_path = public as $$
-declare s public.shifts; v_expected numeric; v_repaid numeric;
+declare s public.shifts; v_expected numeric; v_repaid numeric; v_transport numeric;
 begin
   if p_counted is null or p_counted < 0 or p_counted > 1000000000 then raise exception 'Enter the cash you counted'; end if;
   p_left := coalesce(p_left, 0);
@@ -1396,13 +1429,15 @@ begin
   select s.opening_float + coalesce(sum(total), 0) into v_expected from public.sales
    where shift_id = s.id and status <> 'void' and payment_method = 'cash';
   select coalesce(sum(amount), 0) into v_repaid from public.debt_repayments where shift_id = s.id and method = 'cash';
-  v_expected := v_expected + v_repaid;
+  -- staff transport paid out of this till
+  select coalesce(sum(transport_paid), 0) into v_transport from public.staff_attendance where shift_id = s.id;
+  v_expected := v_expected + v_repaid - v_transport;
   update public.shifts set closed_at = now(), closed_by = auth.uid(), expected_cash = v_expected,
          counted_cash = p_counted, difference = p_counted - v_expected,
          cash_left = round(p_left, 2), cash_removed = round(p_counted - p_left, 2),
          closing_note = left(trim(coalesce(p_note, '')), 200)
    where id = s.id;
-  return jsonb_build_object('opening_float', s.opening_float, 'repayments_cash', v_repaid,
+  return jsonb_build_object('opening_float', s.opening_float, 'repayments_cash', v_repaid, 'transport_paid', v_transport,
     'expected_cash', v_expected, 'counted_cash', p_counted,
     'difference', p_counted - v_expected, 'cash_left', round(p_left, 2), 'cash_removed', round(p_counted - p_left, 2));
 end $$;
@@ -1476,7 +1511,9 @@ create table public.staff (
   pay_type public.pay_type not null default 'monthly',
   rate numeric(12,2) not null default 0 check (rate >= 0),
   active boolean not null default true,
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  transport_daily numeric(12,2) not null default 0 check (transport_daily >= 0),   -- paid from the till on each day present
+  meal_limit numeric(12,2) not null default 1300 check (meal_limit >= 0)           -- free food per day, at menu prices
 );
 -- Set on a sale when a member of staff is buying (staff prices apply).
 alter table public.sales add column staff_id uuid references public.staff(id);
@@ -1513,7 +1550,12 @@ create table public.pay_run_lines (
   bonus numeric(12,2) not null default 0 check (bonus >= 0),
   advances numeric(12,2) not null default 0 check (advances >= 0),
   deductions numeric(12,2) not null default 0 check (deductions >= 0),
-  net numeric(12,2) generated always as (gross + bonus - advances - deductions) stored,
+  statutory numeric(12,2) not null default 0 check (statutory >= 0),     -- PAYE, pension, NHF... as set by the owner
+  statutory_detail jsonb not null default '[]'::jsonb,
+  transport numeric(12,2) not null default 0,                           -- for information: already paid daily from the till
+  meals numeric(12,2) not null default 0,                               -- for information: free staff meals, at menu prices
+  days_present int not null default 0,
+  net numeric(12,2) generated always as (gross + bonus - advances - deductions - statutory) stored,
   unique (run_id, staff_id)
 );
 
@@ -1528,7 +1570,7 @@ create table public.staff_deductions (
   id uuid primary key default gen_random_uuid(),
   staff_id uuid not null references public.staff(id) on delete restrict,
   deduction_date date not null default ((now() at time zone 'Africa/Lagos')::date),
-  kind text not null check (kind in ('infraction','damage','other')),
+  kind text not null check (kind in ('infraction','damage','lateness','punishment','other')),
   reason text not null check (char_length(trim(reason)) between 3 and 200),
   amount numeric(12,2) not null check (amount > 0),
   recovered_run uuid references public.pay_runs(id),
@@ -1537,13 +1579,83 @@ create table public.staff_deductions (
 );
 create index staff_deductions_staff on public.staff_deductions (staff_id) where recovered_run is null;
 
+-- Statutory deductions per staff member (PAYE, pension, NHF, NHIS or other). Nothing is taken until the owner adds one.
+-- Each is a fixed amount per month or a percentage of that month's pay (salary plus bonus).
+create table public.staff_statutory (
+  id uuid primary key default gen_random_uuid(),
+  staff_id uuid not null references public.staff(id) on delete cascade,
+  kind text not null check (kind in ('paye','pension','nhf','nhis','other')),
+  label text not null default '' check (char_length(label) <= 60),
+  amount numeric(12,2) check (amount > 0),
+  percent numeric(5,2) check (percent > 0 and percent <= 100),
+  active boolean not null default true,
+  created_at timestamptz not null default now(),
+  constraint staff_statutory_basis check ((amount is null) <> (percent is null)),
+  unique (staff_id, kind, label)
+);
+
+-- Who came and completed a shift each day. Transport is paid from the till for each day present.
+create table public.staff_attendance (
+  id uuid primary key default gen_random_uuid(),
+  staff_id uuid not null references public.staff(id) on delete restrict,
+  day date not null,
+  present boolean not null,
+  transport_paid numeric(12,2) not null default 0 check (transport_paid >= 0),
+  shift_id uuid references public.shifts(id),     -- the till shift that paid the transport (empty = paid by the owner)
+  note text not null default '' check (char_length(note) <= 200),
+  marked_by uuid default auth.uid(),
+  created_at timestamptz not null default now(),
+  unique (staff_id, day)
+);
+create index staff_attendance_day on public.staff_attendance (day);
+
+-- Salary paid out after a pay run is approved: cash, transfer or cheque, in one or more parts.
+-- A cheque counts as paid to the staff member when issued, but leaves the bank only when it clears.
+create table public.salary_payments (
+  client_ref uuid unique,
+  id uuid primary key default gen_random_uuid(),
+  run_id uuid not null references public.pay_runs(id) on delete restrict,
+  staff_id uuid not null references public.staff(id) on delete restrict,
+  method text not null check (method in ('cash','transfer','cheque')),
+  amount numeric(12,2) not null check (amount > 0),
+  paid_on date not null,
+  reference text not null default '' check (char_length(reference) <= 80),
+  cheque_no text not null default '' check (char_length(cheque_no) <= 30),
+  bank text not null default '' check (char_length(bank) <= 60),
+  cheque_date date,                                   -- the date written on the cheque; later than paid_on = post-dated
+  status text not null check (status in ('paid','issued','cleared','bounced','cancelled')),
+  status_on date,                                     -- when the cheque cleared, bounced or was cancelled
+  note text not null default '' check (char_length(note) <= 200),
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now(),
+  constraint salary_payments_cheque check (
+    (method = 'cheque' and status <> 'paid' and cheque_no <> '' and cheque_date is not null)
+    or (method <> 'cheque' and status = 'paid' and cheque_date is null)),
+  constraint salary_payments_status_date check ((status in ('paid','issued')) = (status_on is null))
+);
+create index salary_payments_run on public.salary_payments (run_id, staff_id);
+
+-- Money paid to the government for PAYE, pension, NHF or NHIS withheld from salaries.
+create table public.statutory_remittances (
+  client_ref uuid unique,
+  id uuid primary key default gen_random_uuid(),
+  kind text not null check (kind in ('paye','pension','nhf','nhis','other')),
+  amount numeric(12,2) not null check (amount > 0),
+  paid_on date not null,
+  account public.money_account not null default 'bank',
+  reference text not null default '' check (char_length(reference) <= 80),
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now()
+);
+
 -- Every advance and deduction a pay run takes, or would take. Advances come first, then deductions, in the order recorded.
--- An item is included while the running total stays within that person's pay plus bonus; the rest waits for next month.
+-- An item is included while the running total stays within that person's pay plus bonus, after statutory deductions;
+-- the rest waits for next month.
 create function private.pay_items(p_run uuid, p_upto date)
 returns table (staff_id uuid, item_id uuid, item text, item_date date, amount numeric, reason text, included boolean)
 language sql stable security definer set search_path = public as $$
   with r as (select * from public.pay_runs where id = p_run),
-  lines as (select l.staff_id, l.gross + l.bonus as pay from public.pay_run_lines l where l.run_id = p_run),
+  lines as (select l.staff_id, l.gross + l.bonus - l.statutory as pay from public.pay_run_lines l where l.run_id = p_run),
   items as (
     select a.staff_id, a.id, 'advance'::text as item, a.advance_date as d, a.amount, ''::text as reason, a.recovered_run, 0 as ord, a.created_at as at
       from public.salary_advances a
@@ -1560,16 +1672,37 @@ language sql stable security definer set search_path = public as $$
     from cand c
 $$;
 
--- Recalculates a draft run's advances and deductions from the records
+-- Recalculates a draft run from the records: days present, transport and meals (for information), statutory
+-- deductions, then the advances and deductions that fit.
 create function private.refresh_pay_run(p_run uuid, p_upto date)
-returns void language sql security definer set search_path = public as $$
+returns void language plpgsql security definer set search_path = public as $$
+declare r public.pay_runs; v_end date;
+begin
+  select * into r from public.pay_runs where id = p_run;
+  if not found or r.status <> 'draft' then return; end if;
+  v_end := (r.period_month + interval '1 month - 1 day')::date;
+  update public.pay_run_lines l set
+      transport = coalesce((select sum(a.transport_paid) from public.staff_attendance a
+                             where a.staff_id = l.staff_id and a.day between r.period_month and v_end), 0),
+      days_present = (select count(*) from public.staff_attendance a
+                       where a.staff_id = l.staff_id and a.present and a.day between r.period_month and v_end),
+      meals = coalesce((select sum(x.discount) from public.sales x where x.staff_id = l.staff_id and x.staff_meal
+                         and x.status <> 'void' and private.local_date(x.created_at) between r.period_month and v_end), 0),
+      statutory_detail = coalesce((select jsonb_agg(jsonb_build_object('kind', t.kind, 'label', t.label,
+                           'amount', coalesce(t.amount, round((l.gross + l.bonus) * t.percent / 100, 2)), 'percent', t.percent)
+                           order by t.kind, t.label)
+                         from public.staff_statutory t where t.staff_id = l.staff_id and t.active), '[]'::jsonb)
+   where l.run_id = p_run;
+  update public.pay_run_lines l
+     set statutory = coalesce((select sum((x->>'amount')::numeric) from jsonb_array_elements(l.statutory_detail) x), 0)
+   where l.run_id = p_run;
   update public.pay_run_lines l
      set advances = coalesce((select sum(p.amount) from private.pay_items(p_run, p_upto) p
                                where p.staff_id = l.staff_id and p.included and p.item = 'advance'), 0),
          deductions = coalesce((select sum(p.amount) from private.pay_items(p_run, p_upto) p
                                  where p.staff_id = l.staff_id and p.included and p.item <> 'advance'), 0)
-   where l.run_id = p_run and exists (select 1 from public.pay_runs r where r.id = p_run and r.status = 'draft')
-$$;
+   where l.run_id = p_run;
+end $$;
 
 create function public.create_pay_run(p_month date)
 returns uuid language plpgsql security definer set search_path = public as $$
@@ -1580,9 +1713,14 @@ begin
     raise exception 'A pay run for that month already exists';
   end if;
   insert into public.pay_runs (period_month) values (v_month) returning id into v_run;
+  -- Days worked: the days marked present that month (26 if attendance was not kept). Monthly staff get the full salary.
   insert into public.pay_run_lines (run_id, staff_id, staff_name, days_worked, gross)
-  select v_run, s.id, s.name, 26, case s.pay_type when 'monthly' then s.rate else s.rate * 26 end
-  from public.staff s where s.active;
+  select v_run, s.id, s.name, d.days, case s.pay_type when 'monthly' then s.rate else s.rate * d.days end
+  from public.staff s
+  cross join lateral (select case when count(*) = 0 then 26 else least(count(*) filter (where a.present), 31) end as days
+                        from public.staff_attendance a
+                       where a.staff_id = s.id and a.day between v_month and (v_month + interval '1 month - 1 day')::date) d
+  where s.active;
   perform private.refresh_pay_run(v_run, private.today());
   return v_run;
 end $$;
@@ -1598,7 +1736,11 @@ begin
                   'reason', p.reason, 'included', p.included) order by p.included desc, p.item_date)
                   from private.pay_items(p_run, private.today()) p where p.staff_id = l.staff_id), '[]'::jsonb),
       'carried', coalesce((select sum(p.amount) from private.pay_items(p_run, private.today()) p
-                            where p.staff_id = l.staff_id and not p.included), 0))
+                            where p.staff_id = l.staff_id and not p.included), 0),
+      'paid', private.salary_paid(p_run, l.staff_id),
+      'owed', greatest(l.net - private.salary_paid(p_run, l.staff_id), 0),
+      'payments', coalesce((select jsonb_agg(to_jsonb(y) order by y.paid_on, y.created_at)
+                              from public.salary_payments y where y.run_id = p_run and y.staff_id = l.staff_id), '[]'::jsonb))
       order by l.staff_name)
     from public.pay_run_lines l where l.run_id = p_run), '[]'::jsonb);
 end $$;
@@ -1624,6 +1766,227 @@ begin
     raise exception 'A staff member has advances and deductions above their pay.';
   end if;
   update public.pay_runs set status = 'approved', pay_date = v_date, account = p_account where id = p_run;
+end $$;
+
+-- Salary counted as paid to a staff member for a run: cash, transfers and cheques handed over (not bounced or cancelled).
+create function private.salary_paid(p_run uuid, p_staff uuid) returns numeric
+language sql stable security definer set search_path = public as $$
+  select coalesce(sum(amount), 0) from public.salary_payments
+   where run_id = p_run and staff_id = p_staff and status in ('paid','issued','cleared')
+$$;
+
+-- Pay a staff member some or all of what an approved run owes them, by cash, transfer or cheque.
+create function public.record_salary_payment(p_run uuid, p_staff uuid, p_method text, p_amount numeric,
+  p_paid_on date default null, p_reference text default '', p_cheque_no text default '', p_bank text default '',
+  p_cheque_date date default null, p_note text default '', p_ref uuid default null)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare r public.pay_runs; l public.pay_run_lines; v_owed numeric; v_id uuid; v_on date := coalesce(p_paid_on, private.today());
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  select id into v_id from public.salary_payments where client_ref = p_ref and p_ref is not null;
+  if v_id is not null then return v_id; end if;   -- the same tap sent twice
+  select * into r from public.pay_runs where id = p_run for update;
+  if not found then raise exception 'Pay run not found'; end if;
+  if r.status <> 'approved' then raise exception 'Approve the pay run before paying salaries'; end if;
+  select * into l from public.pay_run_lines where run_id = p_run and staff_id = p_staff;
+  if not found then raise exception 'This staff member is not on the pay run'; end if;
+  if p_method not in ('cash','transfer','cheque') then raise exception 'Choose cash, transfer or cheque'; end if;
+  if p_amount is null or p_amount <= 0 then raise exception 'Enter the amount paid'; end if;
+  v_owed := l.net - private.salary_paid(p_run, p_staff);
+  if round(p_amount, 2) > v_owed then raise exception '% is owed only %', l.staff_name, private.naira(greatest(v_owed, 0)); end if;
+  if v_on < r.pay_date then raise exception 'The payment date cannot be before the pay run date (%)', to_char(r.pay_date, 'DD Mon YYYY'); end if;
+  if v_on > private.today() then raise exception 'The payment date cannot be in the future'; end if;
+  if p_method = 'cheque' then
+    if char_length(trim(coalesce(p_cheque_no, ''))) < 1 then raise exception 'Enter the cheque number'; end if;
+    if p_cheque_date is null then raise exception 'Enter the date written on the cheque'; end if;
+  end if;
+  insert into public.salary_payments (client_ref, run_id, staff_id, method, amount, paid_on, reference, cheque_no, bank,
+                                      cheque_date, status, note)
+  values (p_ref, p_run, p_staff, p_method, round(p_amount, 2), v_on, left(trim(coalesce(p_reference, '')), 80),
+          case when p_method = 'cheque' then left(trim(p_cheque_no), 30) else '' end,
+          left(trim(coalesce(p_bank, '')), 60),
+          case when p_method = 'cheque' then p_cheque_date end,
+          case when p_method = 'cheque' then 'issued' else 'paid' end, left(trim(coalesce(p_note, '')), 200))
+  returning id into v_id;
+  return v_id;
+end $$;
+
+-- Pay everyone the rest of what they are owed on an approved run, in one go (cash or transfer).
+create function public.pay_all_salaries(p_run uuid, p_method text, p_paid_on date default null)
+returns int language plpgsql security definer set search_path = public as $$
+declare l record; n int := 0;
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  if p_method not in ('cash','transfer') then raise exception 'Pay everyone by cash or transfer; record cheques one by one'; end if;
+  for l in select staff_id, net - private.salary_paid(p_run, staff_id) as owed from public.pay_run_lines
+            where run_id = p_run order by staff_name loop
+    if l.owed > 0 then
+      perform public.record_salary_payment(p_run, l.staff_id, p_method, l.owed, p_paid_on);
+      n := n + 1;
+    end if;
+  end loop;
+  return n;
+end $$;
+
+-- A cheque given to a staff member clears, bounces or is cancelled. A bounced or cancelled cheque is owed again.
+create function public.set_cheque_status(p_payment uuid, p_status text, p_on date default null)
+returns void language plpgsql security definer set search_path = public as $$
+declare c public.salary_payments; v_on date := coalesce(p_on, private.today());
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  select * into c from public.salary_payments where id = p_payment for update;
+  if not found or c.method <> 'cheque' then raise exception 'Cheque not found'; end if;
+  if c.status = p_status then return; end if;
+  if c.status <> 'issued' then raise exception 'This cheque is already marked %', c.status; end if;
+  if p_status not in ('cleared','bounced','cancelled') then raise exception 'Choose cleared, bounced or cancelled'; end if;
+  if v_on < c.paid_on or v_on > private.today() then raise exception 'Choose a date between the day the cheque was issued and today'; end if;
+  if p_status = 'cleared' and v_on < c.cheque_date then
+    raise exception 'This cheque is dated %. It cannot clear before that date.', to_char(c.cheque_date, 'DD Mon YYYY');
+  end if;
+  update public.salary_payments set status = p_status, status_on = v_on where id = p_payment;
+end $$;
+
+-- Every salary cheque, newest first, with what is still waiting to clear.
+create function public.salary_cheques() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  return coalesce((select jsonb_agg(jsonb_build_object('id', c.id, 'staff', s.name, 'period', r.period_month,
+      'amount', c.amount, 'cheque_no', c.cheque_no, 'bank', c.bank, 'paid_on', c.paid_on, 'cheque_date', c.cheque_date,
+      'post_dated', c.cheque_date > c.paid_on, 'status', c.status, 'status_on', c.status_on, 'note', c.note)
+      order by (c.status = 'issued') desc, c.cheque_date desc, c.created_at desc)
+    from public.salary_payments c join public.staff s on s.id = c.staff_id join public.pay_runs r on r.id = c.run_id
+   where c.method = 'cheque'), '[]'::jsonb);
+end $$;
+
+-- Statutory deductions withheld from approved runs, what has been paid to the government, and what is still owed, by kind.
+create function public.statutory_owed() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  return coalesce((select jsonb_agg(jsonb_build_object('kind', k.kind, 'withheld', k.withheld, 'remitted', k.remitted,
+                                                       'owed', k.withheld - k.remitted) order by k.kind)
+    from (select kind, sum(withheld) as withheld, sum(remitted) as remitted from (
+            select x->>'kind' as kind, (x->>'amount')::numeric as withheld, 0::numeric as remitted
+              from public.pay_runs r join public.pay_run_lines l on l.run_id = r.id
+              cross join lateral jsonb_array_elements(l.statutory_detail) x where r.status = 'approved'
+            union all
+            select kind, 0, amount from public.statutory_remittances) u group by kind) k), '[]'::jsonb);
+end $$;
+
+create function public.record_remittance(p_kind text, p_amount numeric, p_paid_on date default null,
+  p_account public.money_account default 'bank', p_reference text default '', p_ref uuid default null)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare v_id uuid; v_on date := coalesce(p_paid_on, private.today());
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  select id into v_id from public.statutory_remittances where client_ref = p_ref and p_ref is not null;
+  if v_id is not null then return v_id; end if;
+  if p_kind not in ('paye','pension','nhf','nhis','other') then raise exception 'Choose what the payment is for'; end if;
+  if p_amount is null or p_amount <= 0 then raise exception 'Enter the amount paid'; end if;
+  if v_on > private.today() then raise exception 'The payment date cannot be in the future'; end if;
+  insert into public.statutory_remittances (client_ref, kind, amount, paid_on, account, reference)
+  values (p_ref, p_kind, round(p_amount, 2), v_on, coalesce(p_account, 'bank'), left(trim(coalesce(p_reference, '')), 80))
+  returning id into v_id;
+  return v_id;
+end $$;
+
+-- ---------- Daily attendance and transport ----------------------------
+-- For the till: today's staff list with transport due, what each has had as free meals today, and who is already marked.
+create function public.attendance_today() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare v_day date := private.today();
+begin
+  if not public.is_till() then raise exception 'Not allowed'; end if;
+  return jsonb_build_object('day', v_day, 'staff', coalesce((select jsonb_agg(jsonb_build_object(
+      'id', s.id, 'name', s.name, 'job_title', s.job_title, 'transport_daily', s.transport_daily, 'meal_limit', s.meal_limit,
+      'meals_today', private.meals_today(s.id),
+      'marked', a.id is not null, 'present', a.present, 'transport_paid', a.transport_paid) order by s.name)
+    from public.staff s left join public.staff_attendance a on a.staff_id = s.id and a.day = v_day
+   where s.active), '[]'::jsonb));
+end $$;
+
+-- Free meals a staff member has had today, at menu prices
+create function private.meals_today(p_staff uuid) returns numeric
+language sql stable security definer set search_path = public as $$
+  select coalesce(sum(discount), 0) from public.sales
+   where staff_id = p_staff and staff_meal and status <> 'void' and private.local_date(created_at) = private.today()
+$$;
+
+-- The cashier marks who came and completed the shift; each one present is paid the day's transport from the till.
+-- Items: [{staff_id, present}]. Anyone already marked today is left as it is (only the owner can change it).
+create function public.record_attendance(p_items jsonb, p_ref uuid default null)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare v_prev jsonb; v_shift uuid; v_day date := private.today(); x record; v_paid numeric := 0; v_n int := 0; v_skip int := 0;
+        v_result jsonb;
+begin
+  if not public.is_till() then raise exception 'Not allowed'; end if;
+  v_prev := private.claim_request(p_ref, 'record_attendance');
+  if v_prev is not null then return v_prev; end if;
+  select id into v_shift from public.shifts where cashier_id = auth.uid() and closed_at is null;
+  if v_shift is null then raise exception 'Open your shift first: transport is paid from the till.'; end if;
+  if jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then raise exception 'Tick who was present'; end if;
+  for x in select s.id, s.transport_daily, coalesce(e.present, false) as present
+             from jsonb_to_recordset(p_items) as e(staff_id uuid, present boolean)
+             join public.staff s on s.id = e.staff_id and s.active loop
+    if exists (select 1 from public.staff_attendance where staff_id = x.id and day = v_day) then
+      v_skip := v_skip + 1; continue;
+    end if;
+    insert into public.staff_attendance (staff_id, day, present, transport_paid, shift_id)
+    values (x.id, v_day, x.present, case when x.present then x.transport_daily else 0 end, case when x.present then v_shift end);
+    v_n := v_n + 1;
+    if x.present then v_paid := v_paid + x.transport_daily; end if;
+  end loop;
+  v_result := jsonb_build_object('marked', v_n, 'already_marked', v_skip, 'transport_paid', v_paid);
+  perform private.remember_request(p_ref, v_result);
+  return v_result;
+end $$;
+
+-- The owner corrects a day. Transport already paid stays recorded (it left the till); p_pay_transport pays it
+-- from the owner's cash when someone present was missed.
+create function public.correct_attendance(p_staff uuid, p_day date, p_present boolean, p_pay_transport boolean default false,
+  p_note text default '')
+returns void language plpgsql security definer set search_path = public as $$
+declare a public.staff_attendance; v_rate numeric;
+begin
+  if not public.is_admin() then raise exception 'Only the owner can change attendance'; end if;
+  if p_day is null or p_day > private.today() then raise exception 'Choose a day up to today'; end if;
+  select transport_daily into v_rate from public.staff where id = p_staff;
+  if not found then raise exception 'Staff member not found'; end if;
+  select * into a from public.staff_attendance where staff_id = p_staff and day = p_day for update;
+  if not found then
+    insert into public.staff_attendance (staff_id, day, present, transport_paid, note)
+    values (p_staff, p_day, coalesce(p_present, false),
+            case when p_present and p_pay_transport then v_rate else 0 end, left(trim(coalesce(p_note, '')), 200));
+  else
+    update public.staff_attendance
+       set present = coalesce(p_present, false),
+           transport_paid = case when a.transport_paid = 0 and p_present and p_pay_transport then v_rate else a.transport_paid end,
+           note = left(trim(coalesce(nullif(p_note, ''), a.note)), 200)
+     where id = a.id;
+  end if;
+end $$;
+
+-- A month of attendance for the owner: each person's days, transport paid and free meals; days open = days a till shift ran.
+create function public.attendance_month(p_month date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare v_from date := date_trunc('month', p_month)::date; v_to date;
+begin
+  if not public.is_admin() then raise exception 'Not allowed'; end if;
+  v_to := (v_from + interval '1 month - 1 day')::date;
+  return jsonb_build_object('month', v_from,
+    'days_open', (select count(distinct private.local_date(opened_at)) from public.shifts
+                   where private.local_date(opened_at) between v_from and v_to),
+    'staff', coalesce((select jsonb_agg(jsonb_build_object('id', s.id, 'name', s.name, 'transport_daily', s.transport_daily,
+        'present', (select count(*) from public.staff_attendance a where a.staff_id = s.id and a.present and a.day between v_from and v_to),
+        'absent', (select count(*) from public.staff_attendance a where a.staff_id = s.id and not a.present and a.day between v_from and v_to),
+        'transport', (select coalesce(sum(transport_paid), 0) from public.staff_attendance a where a.staff_id = s.id and a.day between v_from and v_to),
+        'meals', (select coalesce(sum(x.discount), 0) from public.sales x where x.staff_id = s.id and x.staff_meal and x.status <> 'void'
+                   and private.local_date(x.created_at) between v_from and v_to),
+        'days', (select coalesce(jsonb_object_agg(a.day::text, jsonb_build_object('present', a.present, 'transport', a.transport_paid, 'note', a.note)), '{}'::jsonb)
+                   from public.staff_attendance a where a.staff_id = s.id and a.day between v_from and v_to))
+        order by s.name)
+      from public.staff s where s.active or exists (select 1 from public.staff_attendance a where a.staff_id = s.id and a.day between v_from and v_to)), '[]'::jsonb));
 end $$;
 
 -- ---------- Audit log -------------------------------------------------
@@ -1662,7 +2025,8 @@ declare t text;
 begin
   foreach t in array array['profiles','settings','fixed_costs','materials','gas_settings','recipes','recipe_lines',
     'menu_items','menu_item_components','expenses','capital_entries','staff','salary_advances','staff_deductions','pay_runs',
-    'pay_run_lines','sales','shifts','stock_movements','issue_batches','debtors','debt_repayments'] loop
+    'pay_run_lines','sales','shifts','stock_movements','issue_batches','debtors','debt_repayments',
+    'staff_statutory','staff_attendance','salary_payments','statutory_remittances'] loop
     execute format('create trigger audit_%1$s after insert or update or delete on public.%1$I for each row execute function private.audit()', t);
   end loop;
 end $$;
@@ -1703,9 +2067,13 @@ create view private.cash_events as
   union all
   select advance_date, account, -amount, 'salaries' from public.salary_advances
   union all
-  select r.pay_date, r.account, -sum(l.net), 'salaries'
-    from public.pay_runs r join public.pay_run_lines l on l.run_id = r.id
-   where r.status = 'approved' group by r.id, r.pay_date, r.account
+  select case when method = 'cheque' then status_on else paid_on end,
+         (case when method = 'cash' then 'cash' else 'bank' end)::public.money_account, -amount, 'salaries'
+    from public.salary_payments where status in ('paid','cleared')
+  union all
+  select day, 'cash'::public.money_account, -transport_paid, 'salaries' from public.staff_attendance where transport_paid > 0
+  union all
+  select paid_on, account, -amount, 'salaries' from public.statutory_remittances
   union all
   select entry_date, account,
          case when type in ('opening_balance','owner_in') then amount else -amount end,
@@ -1723,7 +2091,7 @@ $$;
 
 create function private.income(p_from date, p_to date) returns jsonb
 language plpgsql stable security definer set search_path = public as $$
-declare v_sales numeric; v_cogs numeric; v_waste numeric; v_sal numeric; v_exp jsonb; v_exp_total numeric; v_prod numeric; v_prod_list jsonb;
+declare v_sales numeric; v_cogs numeric; v_waste numeric; v_sal numeric; v_trans numeric; v_exp jsonb; v_exp_total numeric; v_prod numeric; v_prod_list jsonb;
 begin
   select coalesce(sum(total), 0) into v_sales from public.sales
    where status <> 'void' and private.local_date(created_at) between p_from and p_to;
@@ -1734,6 +2102,9 @@ begin
   select coalesce(sum(l.gross + l.bonus - l.deductions), 0) into v_sal
     from public.pay_runs r join public.pay_run_lines l on l.run_id = r.id
    where r.status = 'approved' and r.pay_date between p_from and p_to;
+  -- daily transport paid to staff is a staff cost on the day it is paid
+  select coalesce(sum(transport_paid), 0) into v_trans from public.staff_attendance where day between p_from and p_to;
+  v_sal := v_sal + v_trans;
   select coalesce(jsonb_agg(jsonb_build_object('category', category, 'amount', round(amt, 2)) order by amt desc), '[]'::jsonb),
          coalesce(sum(amt), 0)
     into v_exp, v_exp_total
@@ -1748,7 +2119,7 @@ begin
   return jsonb_build_object('from', p_from, 'to', p_to,
     'sales', round(v_sales, 2), 'ingredients_used', round(v_cogs, 2), 'production_costs', v_prod_list,
     'production_total', round(v_prod, 2), 'cost_of_sales', round(v_cogs + v_prod, 2), 'gross_profit', round(v_sales - v_cogs - v_prod, 2),
-    'expenses', v_exp, 'expenses_total', round(v_exp_total, 2), 'salaries', round(v_sal, 2), 'wastage', round(v_waste, 2),
+    'expenses', v_exp, 'expenses_total', round(v_exp_total, 2), 'salaries', round(v_sal, 2), 'staff_transport', round(v_trans, 2), 'wastage', round(v_waste, 2),
     'total_operating', round(v_exp_total + v_sal + v_waste, 2),
     'net_profit', round(v_sales - v_cogs - v_prod - v_exp_total - v_sal - v_waste, 2));
 end $$;
@@ -1780,6 +2151,7 @@ create function private.position(p_as_of date) returns jsonb
 language plpgsql stable security definer set search_path = public as $$
 declare v_cash numeric; v_bank numeric; v_inv numeric; v_prepaid numeric; v_accrued numeric; v_adv numeric;
         v_equip numeric; v_capital numeric; v_retained numeric; v_assets numeric; v_debt numeric; v_ccredit numeric;
+        v_owed numeric; v_cheques numeric; v_stat numeric; v_liab numeric;
 begin
   select coalesce(sum(amount) filter (where account = 'cash'), 0), coalesce(sum(amount) filter (where account = 'bank'), 0)
     into v_cash, v_bank from private.cash_events where d <= p_as_of;
@@ -1805,16 +2177,30 @@ begin
                              and private.local_date(r.paid_at) <= p_as_of), 0) as b
             from public.debtors d) t;
   v_retained := (private.income(date '1900-01-01', p_as_of)->>'net_profit')::numeric;
+  -- Salaries: approved pay owed to staff, less what was paid (a cheque counts once handed over, unless it later
+  -- bounced or was cancelled); cheques handed over but not yet cleared; deductions withheld for the government.
+  select coalesce(sum(l.net), 0) into v_owed from public.pay_runs r join public.pay_run_lines l on l.run_id = r.id
+   where r.status = 'approved' and r.pay_date <= p_as_of;
+  v_owed := v_owed - (select coalesce(sum(amount), 0) from public.salary_payments
+                       where paid_on <= p_as_of and (status in ('paid','issued','cleared') or status_on > p_as_of));
+  select coalesce(sum(amount), 0) into v_cheques from public.salary_payments
+   where method = 'cheque' and paid_on <= p_as_of and (status = 'issued' or status_on > p_as_of);
+  select coalesce(sum((x->>'amount')::numeric), 0) into v_stat
+    from public.pay_runs r join public.pay_run_lines l on l.run_id = r.id cross join lateral jsonb_array_elements(l.statutory_detail) x
+   where r.status = 'approved' and r.pay_date <= p_as_of;
+  v_stat := v_stat - (select coalesce(sum(amount), 0) from public.statutory_remittances where paid_on <= p_as_of);
+  v_liab := v_accrued + v_ccredit + v_owed + v_cheques + v_stat;
   v_assets := v_cash + v_bank + v_inv + v_debt + v_prepaid + v_adv + v_equip;
   return jsonb_build_object('as_of', p_as_of,
     'cash', round(v_cash, 2), 'bank', round(v_bank, 2), 'inventory', round(v_inv, 2), 'debtors', round(v_debt, 2),
     'prepaid', round(v_prepaid, 2),
     'staff_advances', round(v_adv, 2), 'equipment', round(v_equip, 2), 'total_assets', round(v_assets, 2),
     'accrued_expenses', round(v_accrued, 2), 'customer_credit', round(v_ccredit, 2),
-    'total_liabilities', round(v_accrued + v_ccredit, 2),
+    'salaries_owed', round(v_owed, 2), 'cheques_not_cleared', round(v_cheques, 2), 'statutory_owed', round(v_stat, 2),
+    'total_liabilities', round(v_liab, 2),
     'owner_capital', round(v_capital, 2), 'retained_profit', round(v_retained, 2),
     'total_equity', round(v_capital + v_retained, 2),
-    'difference', round(v_assets - v_accrued - v_ccredit - v_capital - v_retained, 2));
+    'difference', round(v_assets - v_liab - v_capital - v_retained, 2));
 end $$;
 
 create function public.financial_position(p_as_of date) returns jsonb
@@ -2185,6 +2571,7 @@ begin
   end if;
   truncate table public.prepared_movements, public.stock_movements, public.issue_batches, public.sale_lines,
     public.debt_repayments, public.sales, public.shifts, public.debtors, public.expenses, public.salary_advances, public.staff_deductions,
+    public.salary_payments, public.staff_attendance, public.statutory_remittances,
     public.pay_run_lines, public.pay_runs, public.capital_entries, public.request_log restart identity;
   update public.materials set stock_qty = 0, avg_cost = 0, ready_qty = 0 where stock_qty <> 0 or avg_cost <> 0 or ready_qty <> 0;
   update public.recipes set ready_qty = 0 where ready_qty <> 0;
@@ -2271,6 +2658,13 @@ create policy advances_delete on public.salary_advances for delete to authentica
 create policy deductions_read on public.staff_deductions for select to authenticated using (public.is_admin());
 create policy deductions_insert on public.staff_deductions for insert to authenticated with check (public.is_admin() and recovered_run is null);
 create policy deductions_delete on public.staff_deductions for delete to authenticated using (public.is_admin() and recovered_run is null);
+create policy statutory_all on public.staff_statutory for all to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy attendance_read on public.staff_attendance for select to authenticated using (public.is_admin());
+create policy salary_payments_read on public.salary_payments for select to authenticated using (public.is_admin());
+-- A payment typed by mistake can be removed, but not a cheque that has cleared, bounced or been cancelled
+create policy salary_payments_delete on public.salary_payments for delete to authenticated using (public.is_admin() and status in ('paid','issued'));
+create policy remittances_read on public.statutory_remittances for select to authenticated using (public.is_admin());
+create policy remittances_delete on public.statutory_remittances for delete to authenticated using (public.is_admin());
 create policy runs_read on public.pay_runs for select to authenticated using (public.is_admin());
 create policy runs_delete on public.pay_runs for delete to authenticated using (public.is_admin() and status = 'draft');
 create policy run_lines_read on public.pay_run_lines for select to authenticated using (public.is_admin());
@@ -2321,6 +2715,10 @@ grant delete on public.pay_runs to authenticated;
 grant update (days_worked, gross, bonus) on public.pay_run_lines to authenticated;
 grant select, delete on public.staff_deductions to authenticated;
 grant insert (client_ref, staff_id, deduction_date, kind, reason, amount) on public.staff_deductions to authenticated;
+-- Statutory settings are typed in by the owner; attendance, payments and remittances only through the functions
+grant select, insert, update, delete on public.staff_statutory to authenticated;
+grant select on public.staff_attendance, public.salary_payments, public.statutory_remittances to authenticated;
+grant delete on public.salary_payments, public.statutory_remittances to authenticated;
 grant execute on all functions in schema public to authenticated;
 
 commit;

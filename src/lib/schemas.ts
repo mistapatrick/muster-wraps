@@ -91,6 +91,8 @@ export const staffSchema = z.object({
   pay_type: z.enum(['monthly', 'daily']),
   rate: money('Pay rate'),
   active: z.boolean(),
+  transport_daily: money('Transport per day'),
+  meal_limit: money('Free meal per day'),
 })
 
 export const capitalSchema = z.object({

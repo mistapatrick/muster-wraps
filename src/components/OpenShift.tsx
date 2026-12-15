@@ -15,6 +15,8 @@ export interface ShiftSummary {
   handover_difference?: number | null
   handover_from?: string | null
   sales_count?: number
+  transport_paid?: number
+  attendance_done?: boolean
   total?: number
   cash?: number
   transfer?: number

@@ -681,6 +681,74 @@ select decide_void((:'mix'::jsonb->>'id')::uuid, true);
 select pg_temp.ok(pg_temp.ready('Egusi Soup') = 9 and pg_temp.ready('Semo') = 5, 'voided sale puts the swallow and soup back', pg_temp.ready('Egusi Soup')::text);
 reset role;
 
+\echo '== PAYROLL: ATTENDANCE, TRANSPORT, STAFF MEALS, STATUTORY, PAYMENTS AND CHEQUES =='
+reset role;
+update public.staff set transport_daily = 500 where name = 'Amina';
+update public.staff set transport_daily = 300 where name = 'Musa';
+update public.recipes set ready_qty = 10 where name = 'Jollof Rice';
+update public.materials set ready_qty = 20 where name = 'Bottle Coke';
+set role authenticated;
+select pg_temp.as_user(3);
+select coalesce((select 1 from shifts where cashier_id = auth.uid() and closed_at is null), (open_shift(0)->>'opening_float')::numeric::int) as shift_open2;
+select pg_temp.ok(jsonb_array_length(attendance_today()->'staff') >= 2 and not (select bool_or((x->>'marked')::boolean) from jsonb_array_elements(attendance_today()->'staff') x), 'the till lists the staff, none marked yet today');
+select record_attendance(jsonb_build_array(jsonb_build_object('staff_id', pg_temp.sid('Amina'), 'present', true),
+                                           jsonb_build_object('staff_id', pg_temp.sid('Musa'), 'present', false)), '55555555-1500-4000-8000-000000000001') as att \gset
+select pg_temp.ok((:'att'::jsonb->>'marked')::int = 2 and (:'att'::jsonb->>'transport_paid')::numeric = 500, 'Amina present (N500 transport from the till), Musa absent (nothing)');
+select pg_temp.ok(record_attendance(jsonb_build_array(jsonb_build_object('staff_id', pg_temp.sid('Amina'), 'present', true)), '55555555-1500-4000-8000-000000000001') = :'att'::jsonb, 'the same tap sent twice pays once');
+select pg_temp.ok((record_attendance(jsonb_build_array(jsonb_build_object('staff_id', pg_temp.sid('Musa'), 'present', true)))->>'already_marked')::int = 1, 'a day already marked cannot be changed at the till');
+select pg_temp.ok((shift_summary()->>'transport_paid')::numeric = 500 and (shift_summary()->>'attendance_done')::boolean, 'the shift shows the transport paid out');
+select pg_temp.fails($$select correct_attendance(pg_temp.sid('Musa'), current_date, true, true)$$, 'cashier cannot correct attendance', 'Only the owner%');
+
+\echo '-- free staff meals, up to N1,300 a day at menu prices'
+select create_sale(pg_temp.cart('Jollof Rice', 1), 'cash', 0, null, null, 0, '', pg_temp.sid('Amina'), true) as meal \gset
+select pg_temp.ok((:'meal'::jsonb->>'total')::numeric = 0 and (:'meal'::jsonb->>'discount')::numeric = 1200 and (:'meal'::jsonb->>'staff_meal')::boolean, 'staff meal: N0 to pay, N1,200 of meal recorded');
+select pg_temp.ok(pg_temp.ready('Jollof Rice') = 9, 'the meal comes off the kitchen count');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Bottle Coke', 1), 'cash', 0, null, null, 0, '', pg_temp.sid('Amina'), true)$$, 'meal over the daily limit refused', 'Amina has ₦100 of free meal left today%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'cash', 0, null, null, 200, 'x', pg_temp.sid('Musa'), true)$$, 'no money off on a free meal', 'A staff meal is already free%');
+select pg_temp.fails($$select create_sale(pg_temp.cart('Jollof Rice', 1), 'cash', 0, null, null, 0, '', null, true)$$, 'a staff meal needs the person', 'Choose who the staff meal is for');
+
+\echo '-- the owner corrects attendance and sees the month'
+select pg_temp.as_user(2);
+select correct_attendance(pg_temp.sid('Musa'), current_date, true, true, 'Came late, forgot to mark');
+select attendance_month(current_date) as am \gset
+select pg_temp.ok((select (x->>'present')::int = 1 and (x->>'transport')::numeric = 500 and (x->>'meals')::numeric = 1200 from jsonb_array_elements(:'am'::jsonb->'staff') x where x->>'name' = 'Amina')
+              and (select (x->>'present')::int = 1 and (x->>'transport')::numeric = 300 from jsonb_array_elements(:'am'::jsonb->'staff') x where x->>'name' = 'Musa'), 'month view: days present, transport and meals per person');
+select pg_temp.ok(((income_statement(current_date, current_date)->>'staff_transport')::numeric) = 800, 'transport counts as a staff cost (N800 today)');
+
+\echo '-- statutory deductions take effect only once entered'
+select create_pay_run((current_date + interval '2 months')::date) as run3 \gset
+select pg_temp.ok((select statutory from pay_run_lines where run_id = :'run3' and staff_name = 'Amina') = 0, 'nothing statutory is taken while none is set');
+insert into staff_statutory (staff_id, kind, amount) values (pg_temp.sid('Amina'), 'paye', 2000);
+insert into staff_statutory (staff_id, kind, percent) values (pg_temp.sid('Amina'), 'pension', 8);
+select pg_temp.ok((select (x->>'statutory')::numeric = 5200 and jsonb_array_length(x->'statutory_detail') = 2
+                     and (x->>'net')::numeric = (x->>'gross')::numeric + (x->>'bonus')::numeric - (x->>'advances')::numeric - (x->>'deductions')::numeric - 5200
+                   from jsonb_array_elements(pay_run_detail(:'run3')) x where x->>'staff_name' = 'Amina'), 'PAYE N2,000 + pension 8% of N40,000 = N5,200 off Amina''s pay');
+select pg_temp.fails($$select record_salary_payment((select id from pay_runs where period_month = date_trunc('month', current_date + interval '2 months')::date), pg_temp.sid('Amina'), 'cash', 100)$$, 'no payment on a draft run', 'Approve the pay run before paying salaries');
+insert into staff_deductions (staff_id, kind, reason, amount) values (pg_temp.sid('Musa'), 'lateness', 'Late four days', 400);
+select pg_temp.ok(exists (select 1 from staff_deductions where kind = 'lateness'), 'late coming is a deduction kind');
+
+\echo '-- paying salaries: transfer, cheque (post-dated, bounced), then everyone else in cash'
+select id as run1 from pay_runs where period_month = date_trunc('month', current_date)::date \gset
+select record_salary_payment(:'run1', pg_temp.sid('Musa'), 'transfer', 10000, null, 'TRF-778') is not null as paid_transfer;
+select pg_temp.fails($$select record_salary_payment((select id from pay_runs where period_month = date_trunc('month', current_date)::date), pg_temp.sid('Musa'), 'cash', 99999999)$$, 'cannot pay more than is owed', 'Musa is owed only%');
+select record_salary_payment(:'run1', pg_temp.sid('Amina'), 'cheque', 20000, null, '', 'CHQ-001', 'GTBank', current_date + 10) as chq \gset
+select pg_temp.ok((select (x->>'post_dated')::boolean and x->>'status' = 'issued' from jsonb_array_elements(salary_cheques()) x where x->>'cheque_no' = 'CHQ-001'), 'post-dated cheque listed as issued');
+select pg_temp.fails($$select set_cheque_status((select id from salary_payments where cheque_no = 'CHQ-001'), 'cleared')$$, 'a post-dated cheque cannot clear early', '%cannot clear before that date%');
+select financial_position(current_date) as fp \gset
+select pg_temp.ok((:'fp'::jsonb->>'cheques_not_cleared')::numeric = 20000 and (:'fp'::jsonb->>'difference')::numeric = 0, 'cheque not yet cleared shown as owed by the bank, statements balance');
+select set_cheque_status(:'chq', 'bounced');
+select pg_temp.ok((select (x->>'paid')::numeric = 0 from jsonb_array_elements(pay_run_detail(:'run1')) x where x->>'staff_name' = 'Amina'), 'a bounced cheque is owed again');
+select pay_all_salaries(:'run1', 'cash') as n_paid \gset
+select pg_temp.ok(:n_paid = 2 and (select bool_and((x->>'owed')::numeric = 0) from jsonb_array_elements(pay_run_detail(:'run1')) x), 'pay everyone the rest in cash');
+select pg_temp.ok((financial_position(current_date)->>'difference')::numeric = 0 and (financial_position(current_date)->>'cheques_not_cleared')::numeric = 0, 'statements balance after paying');
+select record_remittance('paye', 1000, null, 'bank', 'FIRS-123') is not null as remitted;
+select pg_temp.ok((select (x->>'remitted')::numeric = 1000 from jsonb_array_elements(statutory_owed()) x where x->>'kind' = 'paye'), 'PAYE paid to the government recorded');
+select pg_temp.ok((financial_position(current_date)->>'difference')::numeric = 0, 'statements balance after a remittance');
+select pg_temp.as_user(5);
+select pg_temp.fails($$select record_salary_payment((select id from pay_runs where period_month = date_trunc('month', current_date)::date), pg_temp.sid('Musa'), 'cash', 1)$$, 'data entry cannot pay salaries', 'Not allowed');
+select pg_temp.fails($$insert into staff_statutory (staff_id, kind, amount) values (pg_temp.sid('Musa'), 'paye', 100)$$, 'data entry cannot set statutory deductions', '%row-level security%');
+reset role;
+
 \echo '== DELETE TEST DATA =='
 set role authenticated;
 select pg_temp.as_user(1);

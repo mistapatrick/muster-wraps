@@ -37,8 +37,8 @@ export default function Receipt({ sale, settings }: { sale: SaleReceipt; setting
       ))}
       {Number(sale.discount ?? 0) > 0 || sale.staff ? (
         <div style={{ marginTop: '4px' }}>
-          {sale.staff ? <div>Staff sale: {sale.staff}</div> : null}
-          {Number(sale.discount ?? 0) > 0 ? <div>Discount {naira(sale.discount)}{sale.discount_reason && !sale.discount_reason.startsWith('Staff:') ? ` (${sale.discount_reason})` : ''}</div> : null}
+          {sale.staff ? <div>{sale.staff_meal ? 'Free staff meal' : 'Staff sale'}: {sale.staff}</div> : null}
+          {Number(sale.discount ?? 0) > 0 && !sale.staff_meal ? <div>Discount {naira(sale.discount)}{sale.discount_reason && !sale.discount_reason.startsWith('Staff:') ? ` (${sale.discount_reason})` : ''}</div> : null}
         </div>
       ) : null}
       <div style={line} />

@@ -45,7 +45,7 @@ export interface SaleReceipt {
   amount_tendered: number; change_due: number; created_at: string; cashier?: string
   status?: 'completed' | 'void_requested' | 'void'; void_reason?: string
   debtor?: string | null; debtor_balance?: number | null
-  discount?: number; discount_reason?: string; staff?: string | null
+  discount?: number; discount_reason?: string; staff?: string | null; staff_meal?: boolean
   lines: SaleLine[]
 }
 
@@ -89,12 +89,24 @@ export interface Expense {
 export interface Staff {
   id: string; name: string; job_title: string; phone: string
   pay_type: 'monthly' | 'daily'; rate: number; active: boolean
+  transport_daily: number; meal_limit: number
+}
+export type StatKind = 'paye' | 'pension' | 'nhf' | 'nhis' | 'other'
+export interface Statutory { id: string; staff_id: string; kind: StatKind; label: string; amount: number | null; percent: number | null; active: boolean }
+export interface SalaryPayment {
+  id: string; run_id: string; staff_id: string; method: 'cash' | 'transfer' | 'cheque'; amount: number; paid_on: string
+  reference: string; cheque_no: string; bank: string; cheque_date: string | null
+  status: 'paid' | 'issued' | 'cleared' | 'bounced' | 'cancelled'; status_on: string | null; note: string
 }
 export interface PayRun { id: string; period_month: string; status: 'draft' | 'approved'; pay_date: string | null; account: Account | null }
 export interface PayRunLine {
   id: string; run_id: string; staff_id: string; staff_name: string; days_worked: number
   gross: number; bonus: number; advances: number; deductions: number; net: number
+  statutory: number; statutory_detail: { kind: StatKind; label: string; amount: number; percent: number | null }[]
+  /** For information only: transport already paid daily from the till, and free staff meals at menu prices */
+  transport: number; meals: number; days_present: number
   /** From pay_run_detail: each advance and deduction, whether this run takes it, and what waits for next month */
   items?: PayItem[]; carried?: number
+  paid?: number; owed?: number; payments?: SalaryPayment[]
 }
-export interface PayItem { id: string; item: 'advance' | 'infraction' | 'damage' | 'other'; date: string; amount: number; reason: string; included: boolean }
+export interface PayItem { id: string; item: 'advance' | 'infraction' | 'damage' | 'lateness' | 'punishment' | 'other'; date: string; amount: number; reason: string; included: boolean }

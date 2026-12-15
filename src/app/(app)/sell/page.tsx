@@ -32,8 +32,8 @@ export default function SellPage() {
   // Choosing a size and soup for a swallow or an item sold as a half plate
   const [pick, setPick] = useState<{ item: MenuItem; half: boolean; soups: string[]; qty: number } | null>(null)
   // Staff sale and money off
-  const [buyer, setBuyer] = useState<'customer' | 'staff'>('customer')
-  const [staffList, setStaffList] = useState<{ id: string; name: string }[] | null>(null)
+  const [buyer, setBuyer] = useState<'customer' | 'staff' | 'meal'>('customer')
+  const [staffList, setStaffList] = useState<{ id: string; name: string; meal_limit?: number; meals_today?: number }[] | null>(null)
   const [staffId, setStaffId] = useState('')
   const [discount, setDiscount] = useState('')
   const [reason, setReason] = useState('')
@@ -88,6 +88,10 @@ export default function SellPage() {
   }, [cart])
   const free = (id: string) => { const l = left(id); return l == null ? Infinity : l - (used[id] ?? 0) }
   const staff = buyer === 'staff' && !!staffId
+  // A free staff meal: menu prices, nothing to pay, up to the person's daily limit
+  const meal = buyer === 'meal'
+  const mealPerson = meal ? staffList?.find((x) => x.id === staffId) : undefined
+  const mealLeft = mealPerson ? Math.max(Number(mealPerson.meal_limit ?? 0) - Number(mealPerson.meals_today ?? 0), 0) : 0
   const lines = useMemo(() => cart.filter((l) => byId.has(l.id)).map((l) => {
     const m = byId.get(l.id)!
     const { unit, total } = priceLine(l, m, cart, staff)
@@ -97,7 +101,7 @@ export default function SellPage() {
   }), [cart, byId, staff])
   const subtotal = lines.reduce((s, l) => s + l.total, 0)
   const off = Math.min(Number(discount || 0), subtotal)
-  const total = subtotal - off
+  const total = meal ? 0 : subtotal - off
   const count = lines.reduce((s, l) => s + l.qty, 0)
   const cash = Number(tendered || 0)
   const change = cash - total
@@ -106,7 +110,9 @@ export default function SellPage() {
   const debtor = debtors?.find((d) => d.id === debtorId) ?? null
   const overLimit = method === 'credit' && !!debtor && total > Number(debtor.available)
   const cap = Number(data?.settings.cashier_discount_max ?? 0)
-  const discountProblem = off > 0 && reason.trim().length < 3 ? 'Give a reason for the discount'
+  const discountProblem = meal ? (!staffId ? 'Choose who the staff meal is for'
+      : subtotal > mealLeft ? `${mealPerson?.name} has only ${naira(mealLeft)} of free meal left today. Take something off, or sell it as a normal staff sale.` : '')
+    : off > 0 && reason.trim().length < 3 ? 'Give a reason for the discount'
     : !isOwner && off > cap ? `A cashier can take off up to ${naira(cap)}. Ask the owner for more.`
     : buyer === 'staff' && !staffId ? 'Choose the member of staff' : ''
 
@@ -163,13 +169,13 @@ export default function SellPage() {
     setPick((p) => p && ({ ...p, soups: p.soups.includes(id) ? p.soups.filter((x) => x !== id) : p.soups.length >= 5 ? p.soups : [...p.soups, id] }))
   }
 
-  async function chooseBuyer(b: 'customer' | 'staff') {
+  async function chooseBuyer(b: 'customer' | 'staff' | 'meal') {
     setBuyer(b)
     if (b === 'customer') { setStaffId(''); return }
-    if (!staffList) {
-      try { setStaffList(await q<{ id: string; name: string }[]>(supabase().rpc('staff_for_till'))) }
-      catch (e) { toast(errorText(e), 'error') }
-    }
+    if (b === 'meal') setDiscount('')
+    // Fresh each time, so the meal already taken today is up to date
+    try { setStaffList((await q<{ staff: { id: string; name: string; meal_limit: number; meals_today: number }[] }>(supabase().rpc('attendance_today'))).staff) }
+    catch (e) { toast(errorText(e), 'error') }
   }
   function resetExtras() { setBuyer('customer'); setStaffId(''); setDiscount(''); setReason('') }
 
@@ -187,18 +193,19 @@ export default function SellPage() {
   async function complete() {
     if (!lines.length) return
     if (discountProblem) return toast(discountProblem, 'error')
-    if (method === 'cash' && cash < total) return toast('Cash received is less than the total', 'error')
+    if (!meal && method === 'cash' && cash < total) return toast('Cash received is less than the total', 'error')
     if (method === 'credit' && !debtor) return toast('Choose the debtor', 'error')
     if (overLimit) return toast(`${debtor!.name} can only take ${naira(debtor!.available)} more on credit`, 'error')
     setBusy(true)
     const details = {
       p_items: lines.map((l) => ({ menu_item_id: l.id, quantity: l.qty, half: l.half, soups: l.soups })),
-      p_method: method,
-      p_tendered: method === 'cash' ? cash : 0,
-      p_debtor: method === 'credit' ? debtorId : null,
-      p_discount: off,
-      p_discount_reason: off > 0 ? reason.trim() : '',
-      p_staff: staff ? staffId : null,
+      p_method: meal ? 'cash' : method,
+      p_tendered: !meal && method === 'cash' ? cash : 0,
+      p_debtor: !meal && method === 'credit' ? debtorId : null,
+      p_discount: meal ? 0 : off,
+      p_discount_reason: !meal && off > 0 ? reason.trim() : '',
+      p_staff: staff || (meal && staffId) ? staffId : null,
+      p_staff_meal: meal,
     }
     try {
       // Same cart and payment as a failed attempt = same reference, so a retry never records the sale twice.
@@ -209,7 +216,7 @@ export default function SellPage() {
       setTendered('')
       resetExtras()
       setOpen(false)
-      if (method === 'credit') { setDebtors(null); setDebtorId(null); setMethod('cash') }
+      if (!meal && method === 'credit') { setDebtors(null); setDebtorId(null); setMethod('cash') }
     } catch (e) {
       const msg = errorText(e)
       const network = /network|connection|still being processed/i.test(msg)
@@ -299,8 +306,8 @@ export default function SellPage() {
         footer={<>
           <Button variant="secondary" onClick={() => { setCart([]); resetExtras(); saleRef.reset(); setOpen(false) }}>Clear</Button>
           <Button className="flex-1" size="lg" busy={busy} onClick={complete}
-            disabled={!lines.length || !!discountProblem || (method === 'cash' && cash < total) || (method === 'credit' && (!debtor || overLimit))}>
-            {method === 'credit' ? 'Sell on Credit' : 'Complete Sale'} · {naira(total)}
+            disabled={!lines.length || !!discountProblem || (!meal && method === 'cash' && cash < total) || (!meal && method === 'credit' && (!debtor || overLimit))}>
+            {meal ? `Record free staff meal · ${naira(subtotal)}` : <>{method === 'credit' ? 'Sell on Credit' : 'Complete Sale'} · {naira(total)}</>}
           </Button>
         </>}>
         <ul className="divide-y divide-neutral-100">
@@ -320,24 +327,26 @@ export default function SellPage() {
         </ul>
         <div className="space-y-2 rounded-xl border border-neutral-200 p-3">
           <p className="text-sm font-semibold">Who is buying?</p>
-          <Segmented value={buyer} onChange={chooseBuyer} options={[{ value: 'customer', label: 'Customer' }, { value: 'staff', label: 'Staff (staff prices)' }]} />
-          {buyer === 'staff' ? (
+          <Segmented value={buyer} onChange={chooseBuyer} options={[{ value: 'customer', label: 'Customer' }, { value: 'staff', label: 'Staff (staff prices)' }, { value: 'meal', label: 'Staff meal (free)' }]} />
+          {buyer !== 'customer' ? (
             <Select value={staffId} onChange={(e) => setStaffId(e.target.value)} aria-label="Member of staff">
               <option value="">{staffList ? 'Choose the member of staff' : 'Loading staff…'}</option>
-              {(staffList ?? []).map((st) => <option key={st.id} value={st.id}>{st.name}</option>)}
+              {(staffList ?? []).map((st) => <option key={st.id} value={st.id}>{st.name}{meal ? ` · ${naira(Math.max(Number(st.meal_limit ?? 0) - Number(st.meals_today ?? 0), 0))} left today` : ''}</option>)}
             </Select>
           ) : null}
-          <div className="grid grid-cols-2 gap-2">
+          {meal && mealPerson ? <p className="tabular text-sm">This meal: <b>{naira(subtotal)}</b> at menu prices · {mealPerson.name} has {naira(mealLeft)} of {naira(mealPerson.meal_limit)} left today. Nothing to pay.</p> : null}
+          {!meal ? <div className="grid grid-cols-2 gap-2">
             <Field label="Money off (₦)" hint={isOwner ? 'Owner: no limit' : `Up to ${naira(cap)}`}>
               <NumberInput value={discount} onChange={(e) => setDiscount(e.target.value.replace(/[^\d.]/g, ''))} placeholder="0" />
             </Field>
             <Field label="Reason">
               <Input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={120} placeholder="e.g. Regular customer" />
             </Field>
-          </div>
-          {off > 0 ? <p className="tabular text-sm">Before discount {naira(subtotal)} · less {naira(off)} · <b>to pay {naira(total)}</b></p> : null}
+          </div> : null}
+          {!meal && off > 0 ? <p className="tabular text-sm">Before discount {naira(subtotal)} · less {naira(off)} · <b>to pay {naira(total)}</b></p> : null}
           {discountProblem ? <p className="text-sm font-semibold text-wrap">{discountProblem}</p> : null}
         </div>
+        {meal ? null : <>
         <div>
           <p className="mb-1 text-sm font-semibold">Payment</p>
           <Segmented value={method} onChange={chooseMethod} options={[
@@ -392,6 +401,7 @@ export default function SellPage() {
         ) : (
           <p className="rounded-xl bg-orange-50 p-3 text-sm">Confirm the {method === 'pos' ? 'POS slip' : 'bank alert'} for <b className="tabular">{naira(total)}</b> before completing the sale.</p>
         )}
+        </>}
       </Modal>
 
       <Modal open={!!pick} onClose={() => setPick(null)} title={pick?.item.name ?? ''}

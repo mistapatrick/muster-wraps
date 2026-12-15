@@ -18,7 +18,7 @@ const AREAS: Record<string, { label: string; entities: string[] }> = {
   kitchen: { label: 'Kitchen: posted to till, store issues', entities: ['prepared_movements', 'issue_batches'] },
   store: { label: 'Store: received, issued, counted', entities: ['stock_movements'] },
   money: { label: 'Expenses and capital', entities: ['expenses', 'capital_entries'] },
-  payroll: { label: 'Payroll', entities: ['staff', 'salary_advances', 'staff_deductions', 'pay_runs', 'pay_run_lines'] },
+  payroll: { label: 'Payroll', entities: ['staff', 'salary_advances', 'staff_deductions', 'pay_runs', 'pay_run_lines', 'staff_attendance', 'salary_payments', 'staff_statutory', 'statutory_remittances'] },
   setup: { label: 'Menu, prices, recipes, settings', entities: ['materials', 'recipes', 'recipe_lines', 'menu_items', 'menu_item_components', 'settings', 'fixed_costs', 'gas_settings'] },
   accounts: { label: 'User accounts', entities: ['profiles'] },
 }
@@ -28,6 +28,7 @@ const ENTITY: Record<string, string> = {
   capital_entries: 'capital entry', staff: 'staff record', salary_advances: 'salary advance', staff_deductions: 'pay deduction',
   pay_runs: 'pay run', pay_run_lines: 'pay run line', settings: 'business info', fixed_costs: 'fixed cost', gas_settings: 'gas setting',
   profiles: 'user account', issue_batches: 'store issue', debtors: 'debtor', debt_repayments: 'debt payment', prepared_movements: 'till entry',
+  staff_attendance: 'attendance', salary_payments: 'salary payment', staff_statutory: 'statutory deduction setting', statutory_remittances: 'payment to government',
 }
 const VERB: Record<string, string> = { insert: 'added', update: 'changed', delete: 'deleted' }
 const METHOD: Record<string, string> = { cash: 'cash', transfer: 'transfer', pos: 'POS', credit: 'credit' }
